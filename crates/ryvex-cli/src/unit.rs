@@ -254,8 +254,15 @@ pub fn answer_module(payload: &[u8], kept: &Arc<WorkerCache>) -> Result<Answer, 
             ryvex_ir::verify::module(&m).map_err(|e| format!("the module of the request: {e}"))?;
             ryvex_opt::optimize_for(&mut m, level, unit.layout(target));
             let code = Rc::new(Recorded::default());
-            reuse::with(code.clone(), || crate::targets::compile_functions(&m, target))
-                .map_err(|e| format!("the backend: {}", e.0))?;
+            let compiled = reuse::with(code.clone(), || {
+                if unit.mapped {
+                    let bare = ryvex_debug::marks::without_marks(&m).0;
+                    ryvex_codegen::srcmap::collect(|| crate::targets::compile_functions(&bare, target)).0
+                } else {
+                    crate::targets::compile_functions(&m, target)
+                }
+            });
+            compiled.map_err(|e| format!("the backend: {}", e.0))?;
             let object = module::made(&m, &code.0.borrow());
             Ok(Some((Made { object, assembly: String::new() }, false)))
         })
@@ -313,22 +320,38 @@ fn answer_made(
     Ok(Answer { kind: Kind::UnitMade, payload, entries, done })
 }
 
+/// A unit of C with the settings of this thread. `None`: it cannot be
+/// written.
+fn unit_of(pre: &Preprocessed, options: &ryvex_c::Options, asked: &Asked) -> Option<Unit> {
+    let target = options.target();
+    let level = options.opt as u8;
+    let origin = Origin { fingerprint: dist::fingerprint(&target.name(), level), target: target.name(), level };
+    let settings = Settings::current();
+    let asked = asked.clone();
+    Some(Unit { origin, settings, options: options.optimizer_to_bytes(), asked, unit: pre.to_bytes()? })
+}
+
 /// The object of a unit made by a worker; `None`: the build is to
 /// compile it. The settings are those of this thread.
 pub fn make_c(
     workers: &Workers,
     pre: &Preprocessed,
     options: &ryvex_c::Options,
-    asked: Asked,
+    asked: &Asked,
     name: &str,
 ) -> Option<Made> {
-    let target = options.target();
-    let level = options.opt as u8;
-    let origin = Origin { fingerprint: dist::fingerprint(&target.name(), level), target: target.name(), level };
-    let settings = Settings::current();
-    let unit = Unit { origin, settings, options: options.optimizer_to_bytes(), asked, unit: pre.to_bytes()? };
-    let key = unit.key(pre);
-    workers.through(&unit.origin, &key, Kind::Unit, || unit.to_bytes(), name)
+    let unit = unit_of(pre, options, asked)?;
+    workers.through(&unit.origin, &unit.key(pre), Kind::Unit, || unit.to_bytes(), name)
+}
+
+/// The key under which a build keeps the object of a unit for the next ones
+/// on this machine: that of the workers, all the object is made from, and
+/// the version of RYVEX. The settings are those of this thread.
+pub fn key_of_object(pre: &Preprocessed, options: &ryvex_c::Options, asked: &Asked) -> Option<String> {
+    let unit = unit_of(pre, options, asked)?;
+    let mut w = Writer::new();
+    unit.origin.write(&mut w);
+    Some(reuse::key(&[&w.bytes, unit.key(pre).as_bytes()]))
 }
 
 /// The object of a file of LLVM IR, made by a worker as `ryvex ir build

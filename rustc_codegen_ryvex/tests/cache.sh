@@ -20,6 +20,7 @@
 # Usage: tests/cache.sh
 # As tests/run.sh: RYVEX_BACKEND, RYVEX_OPT_LEVEL (default 0), RYVEX_TARGET
 # (the executables are run under the emulator of its architecture).
+# RYVEX_DEBUGINFO: the level of -C debuginfo (default 0).
 
 set -u
 export RUST_BACKTRACE=0
@@ -30,7 +31,7 @@ backend=${RYVEX_BACKEND:-$root/target/debug/librustc_codegen_ryvex.so}
 toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$root/rust-toolchain.toml")
 rustc="rustc +$toolchain"
 level=${RYVEX_OPT_LEVEL:-0}
-flags="--edition 2024 -C panic=abort -C opt-level=$level"
+flags="--edition 2024 -C panic=abort -C opt-level=$level -C debuginfo=${RYVEX_DEBUGINFO:-0}"
 
 run=""
 target=${RYVEX_TARGET:-}
@@ -87,7 +88,7 @@ build() {
     shift
     mkdir -p "$work/$out"
     (cd "$work/$out" && env RYVEX_HOME="$home" "$@" \
-        $rustc -Zcodegen-backend="$backend" $flags ../edits.rs -o prog) >"$work/$out.log" 2>&1
+        $rustc -Zcodegen-backend="$backend" $flags --remap-path-prefix "$work/$out=/build" ../edits.rs -o prog) >"$work/$out.log" 2>&1
 }
 
 # The numbers of the line of what a build reused: "reused compiled".

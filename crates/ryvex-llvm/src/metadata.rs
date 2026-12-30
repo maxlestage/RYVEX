@@ -73,6 +73,28 @@ impl Metadata {
         }
     }
 
+    /// The nodes of a text that has nothing else, one on each line.
+    pub(crate) fn of_text(text: &str, exact: bool) -> Result<Metadata, String> {
+        let toks = crate::lexer::lex(text).map_err(|e| e.to_string())?;
+        let mut metadata = Metadata::new(exact);
+        let mut at = 0;
+        while let Some(first) = toks.get(at) {
+            let after = |n: usize| toks.get(at + n).map(|t| &t.tok);
+            if let (Tok::Meta(name), Some(Tok::Punct('='))) = (&first.tok, after(1)) {
+                let distinct = matches!(after(2), Some(Tok::Ident(d)) if d == "distinct");
+                metadata.define(name, &toks, at + if distinct { 3 } else { 2 });
+            }
+            at += toks[at..].iter().take_while(|t| t.line == first.line).count();
+        }
+        metadata.toks = toks;
+        Ok(metadata)
+    }
+
+    /// The node of a name (`5` for `!5`).
+    pub(crate) fn named(&self, name: &str) -> Option<NodeId> {
+        self.nodes.get(name).copied().map(NodeId)
+    }
+
     fn tok(&self, at: u32) -> Option<&Tok> {
         self.toks.get(at as usize).map(|t| &t.tok)
     }

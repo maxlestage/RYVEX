@@ -18,11 +18,12 @@ root=$(dirname "$here")
 ryvex=${1:?the path of ryvex}
 backend=${RYVEX_BACKEND:-$root/target/debug/librustc_codegen_ryvex.so}
 toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$root/rust-toolchain.toml")
-flags="--edition 2024 -C opt-level=${RYVEX_OPT_LEVEL:-0} --emit=obj -Zcodegen-backend=$backend"
+flags="--edition 2024 -C opt-level=${RYVEX_OPT_LEVEL:-0} -C debuginfo=${RYVEX_DEBUGINFO:-0} --emit=obj -Zcodegen-backend=$backend"
 [ -n "${RYVEX_TARGET:-}" ] && flags="$flags --target $RYVEX_TARGET"
 unset RYVEX_WORKERS RYVEX_EXPLAIN RYVEX_CACHE RYVEX_WORKER_KEY 2>/dev/null
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/ryvex-workers-tests.XXXXXX") || exit 2
+: >"$work/worker"
 "$ryvex" worker --listen 127.0.0.1:0 2>"$work/worker" &
 worker=$!
 trap 'kill $worker 2>/dev/null; rm -rf "$work"' EXIT INT TERM

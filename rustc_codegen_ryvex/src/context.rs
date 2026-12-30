@@ -63,6 +63,9 @@ pub struct ModuleCx<'tcx> {
     /// With `RYVEX_EXPLAIN`, the instance of each symbol named, as rustc
     /// writes it, for what the cache says of the functions (see `cache`).
     pub names: Option<RefCell<HashMap<String, String>>>,
+    /// The debugging information, when it is asked for (see
+    /// [`crate::debug`]).
+    pub debug: Option<crate::debug::Debug<'tcx>>,
 }
 
 impl<'tcx> ModuleCx<'tcx> {
@@ -81,6 +84,7 @@ impl<'tcx> ModuleCx<'tcx> {
             assembly: String::new(),
             reported: BTreeSet::new(),
             names: crate::cache::explains().then(Default::default),
+            debug: None,
         }
     }
 

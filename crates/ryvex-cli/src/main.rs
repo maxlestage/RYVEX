@@ -17,7 +17,6 @@ mod driver;
 mod fuzz;
 mod incremental;
 mod ir;
-mod irdebug;
 mod json;
 mod linkopt;
 mod llvm_build;

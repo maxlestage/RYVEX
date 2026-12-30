@@ -158,6 +158,121 @@ impl DebugInfo {
     }
 }
 
+/// The debugging information of a module that a front-end makes itself, in
+/// the nodes that LLVM IR has: it writes them as it meets what they
+/// describe, puts the marks in its functions, and gives all of it to what
+/// writes the sections ([`Written::finish`]).
+///
+/// Until then a [`NodeId`] is the number of the node: the text of a node
+/// names it `!7` ([`std::fmt::Display`] of [`Name`]).
+#[derive(Default)]
+pub struct Written {
+    text: String,
+    nodes: u32,
+    info: DebugInfo,
+}
+
+/// The name of a node in the text of the others; `null` for none.
+pub struct Name(pub Option<NodeId>);
+
+impl std::fmt::Display for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(id) => write!(f, "!{}", id.0),
+            None => f.write_str("null"),
+        }
+    }
+}
+
+/// A string of the text of a node, with its quotes.
+pub fn quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for &b in text.as_bytes() {
+        match b {
+            b' '..=b'~' if b != b'"' && b != b'\\' => out.push(b as char),
+            _ => out.push_str(&format!("\\{b:02X}")),
+        }
+    }
+    out.push('"');
+    out
+}
+
+impl Written {
+    /// A node that others may name before it is written.
+    pub fn reserve(&mut self) -> NodeId {
+        self.nodes += 1;
+        NodeId(self.nodes - 1)
+    }
+
+    /// Writes a node: `text` is what follows `!7 =`, on one line.
+    pub fn write(&mut self, id: NodeId, text: &str) {
+        self.text.push_str(&format!("!{} = {text}\n", id.0));
+    }
+
+    /// A new node.
+    pub fn add(&mut self, text: &str) -> NodeId {
+        let id = self.reserve();
+        self.write(id, text);
+        id
+    }
+
+    /// A node that is a list of others.
+    pub fn list(&mut self, items: &[Option<NodeId>]) -> NodeId {
+        let names: Vec<String> = items.iter().map(|&n| Name(n).to_string()).collect();
+        self.add(&format!("!{{{}}}", names.join(", ")))
+    }
+
+    /// The body of the function of a symbol, compiled or inlined.
+    pub fn body(&mut self, symbol: &str, subprogram: NodeId) -> usize {
+        self.info.body(symbol.to_string(), subprogram)
+    }
+
+    /// The number of the marks of a block or a variable in a body
+    /// ([`debug_var`]).
+    pub fn number(&mut self, body: usize, what: Numbered) -> Option<u32> {
+        self.info.number(body, what)
+    }
+
+    /// The number of a place, for the marks of the code that no optimizer
+    /// changes ([`DebugInfo::places`]).
+    pub fn place(&mut self, place: Place) -> u32 {
+        self.info.place(place)
+    }
+
+    /// The `DIGlobalVariableExpression` of a variable with static storage.
+    pub fn global(&mut self, symbol: &str, expression: NodeId) {
+        self.info.globals.push((symbol.to_string(), vec![expression]));
+    }
+
+    /// What the marks mean. `unit` is the `DICompileUnit`; `exact`: the
+    /// functions have the marks of code that no optimizer changes.
+    pub fn finish(self, unit: NodeId, exact: bool) -> Result<DebugInfo, String> {
+        let Written { mut text, nodes, mut info } = self;
+        text.push_str(&format!("!llvm.dbg.cu = !{{!{}}}\n", unit.0));
+        let metadata = Metadata::of_text(&text, exact)?;
+        let ids: Vec<Option<NodeId>> = (0..nodes).map(|n| metadata.named(&n.to_string())).collect();
+        let settle = |id: &mut NodeId| {
+            *id = ids.get(id.0 as usize).copied().flatten().ok_or(format!("the node !{} is not written", id.0))?;
+            Ok::<_, String>(())
+        };
+        for body in &mut info.bodies {
+            settle(&mut body.subprogram)?;
+            for n in &mut body.numbered {
+                match n {
+                    Numbered::Block(id) => settle(id)?,
+                    Numbered::Variable(v) => settle(&mut v.node)?,
+                }
+            }
+        }
+        info.places.iter_mut().try_for_each(|p| settle(&mut p.scope))?;
+        info.globals.iter_mut().flat_map(|g| &mut g.1).try_for_each(settle)?;
+        (info.numbers, info.place_numbers) = Default::default();
+        info.metadata = Arc::new(metadata);
+        Ok(info)
+    }
+}
+
 /// The most scopes one is in, and calls it is inlined in: beyond, or in a
 /// cycle, the scope is not described.
 const DEPTH: usize = 512;
@@ -951,5 +1066,49 @@ pub(crate) fn settle(f: &mut Function) {
                 *what = DebugValue::Unknown;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nodes_that_a_front_end_writes() {
+        let mut w = Written::default();
+        let unit = w.reserve();
+        let subprogram = w.reserve();
+        let file = w.add(&format!("!DIFile(filename: {}, directory: {})", quoted("a \"b\"\\é.rs"), quoted("/w")));
+        w.write(unit, &format!("distinct !DICompileUnit(language: DW_LANG_Rust, file: {})", Name(Some(file))));
+        let (body, again) = (w.body("f", subprogram), w.body("f", subprogram));
+        assert_eq!(body, again);
+        let none = w.list(&[None, Some(file)]);
+        let text = format!("distinct !DISubprogram(name: \"f\", scope: {}, file: {}", Name(None), Name(Some(file)));
+        w.write(subprogram, &format!("{text}, unit: {}, retainedNodes: {})", Name(Some(unit)), Name(Some(none))));
+        let block = w.add(&format!("distinct !DILexicalBlock(scope: {}, line: 3)", Name(Some(subprogram))));
+        assert_eq!(w.number(body, Numbered::Block(block)), Some(0));
+        assert_eq!(w.number(body, Numbered::Block(block)), Some(0));
+        let place = Place { scope: block, line: 3, column: 9 };
+        assert_eq!((w.place(place), w.place(Place { line: 4, ..place }), w.place(place)), (0, 1, 0));
+        let info = w.finish(unit, true).expect("the nodes");
+        let of = |id: NodeId| info.metadata.node(id).expect("a node");
+        let subprogram = of(info.bodies[info.functions["f"]].subprogram);
+        assert_eq!(subprogram.kind, "DISubprogram");
+        let Numbered::Block(block) = info.bodies[0].numbered[0] else { panic!("a block") };
+        assert_eq!((of(block).kind, of(block).number("line")), ("DILexicalBlock", 3));
+        assert_eq!(info.places[0].scope, block);
+        let file = of(subprogram.node("file").expect("its file"));
+        assert_eq!(file.text("filename").as_deref(), Some("a \"b\"\\é.rs"));
+        assert!(info.metadata.exact);
+    }
+
+    /// A node named and never written is an error, not another node.
+    #[test]
+    fn a_node_that_is_not_written() {
+        let mut w = Written::default();
+        let unit = w.add("distinct !DICompileUnit(language: DW_LANG_Rust)");
+        let missing = w.reserve();
+        w.body("f", missing);
+        assert!(w.finish(unit, false).is_err());
     }
 }

@@ -114,12 +114,14 @@ pub fn open<'a>(
 /// `RYVEX_WORKERS` names (`ryvex worker`), as `ryvex cc` has its files
 /// compiled; `None`: there is none, none is free, or it failed, and the
 /// module is compiled here. The settings are those of this thread.
+/// `mapped`: a debugger is told of the code.
 /// `RYVEX_EXPLAIN` says which.
 pub fn by_a_worker(
     tcx: TyCtxt<'_>,
     module: &ryvex_ir::Module,
     level: ryvex_opt::Level,
     vectors: bool,
+    mapped: bool,
 ) -> Option<(ryvex_ir::Module, ryvex_remote::module::Code)> {
     let workers = ryvex_remote::units::Workers::of_environment(explains());
     let workers = workers.unwrap_or_else(|e| tcx.dcx().fatal(format!("RYVEX: {e}")))?;
@@ -129,7 +131,7 @@ pub fn by_a_worker(
     }
     let target = Target::new(target_arch(tcx), Os::Linux);
     let name = tcx.crate_name(rustc_span::def_id::LOCAL_CRATE);
-    ryvex_remote::module::compile(&workers, module, target, level as u8, vectors, name.as_str())
+    ryvex_remote::module::compile(&workers, module, target, level as u8, vectors, mapped, name.as_str())
 }
 
 /// The file of this library, as the process mapped it (rustc loads it from

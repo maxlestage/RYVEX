@@ -134,6 +134,9 @@ pub struct Function {
     /// (offset in its code, line of its file): from there on, the code is
     /// that of the line. Of several at one offset, the last counts.
     pub rows: Vec<(u64, u32)>,
+    /// (offset in its code, column of the line of the row there), in the
+    /// order of the code; that of the other rows is not known.
+    pub columns: Vec<(u64, u32)>,
     /// The offset of its code where a breakpoint on the function goes, past
     /// the prologue (`DW_LNS_set_prologue_end` on the row there): debuggers
     /// read it rather than analyse the prologue, which they cannot for the
@@ -334,6 +337,7 @@ const DW_LNS_COPY: u8 = 1;
 const DW_LNS_ADVANCE_PC: u8 = 2;
 const DW_LNS_ADVANCE_LINE: u8 = 3;
 const DW_LNS_SET_FILE: u8 = 4;
+const DW_LNS_SET_COLUMN: u8 = 5;
 const DW_LNS_SET_PROLOGUE_END: u8 = 10;
 const DW_LNE_END_SEQUENCE: u8 = 1;
 const DW_LNE_SET_ADDRESS: u8 = 2;
@@ -1280,7 +1284,7 @@ impl Unit {
                 out.u8(DW_LNS_SET_FILE);
                 out.uleb(f.file as u64 + 1);
             }
-            let (mut addr, mut line, mut file) = (0u64, 1i64, f.file);
+            let (mut addr, mut line, mut column, mut file) = (0u64, 1i64, 0, f.file);
             for (at, l) in rows(f) {
                 if at > addr {
                     out.u8(DW_LNS_ADVANCE_PC);
@@ -1296,6 +1300,11 @@ impl Unit {
                     out.u8(DW_LNS_ADVANCE_LINE);
                     out.sleb(l as i64 - line);
                     line = l as i64;
+                }
+                if column_at(f, at) != column {
+                    column = column_at(f, at);
+                    out.u8(DW_LNS_SET_COLUMN);
+                    out.uleb(column as u64);
                 }
                 if f.prologue_end == Some(at) {
                     out.u8(DW_LNS_SET_PROLOGUE_END);
@@ -1315,7 +1324,8 @@ impl Unit {
 
 /// The rows of a function in the order of the code, inside it, one per
 /// offset (the last given wins), without repeating a line (but on the end
-/// of the prologue); a line of 0 is none and is left out.
+/// of the prologue, or at another column); a line of 0 is none and is left
+/// out.
 pub fn rows(f: &Function) -> Vec<(u64, u32)> {
     let mut rows: Vec<(u64, u32)> = f.rows.iter().copied().filter(|r| r.0 < f.size && r.1 > 0).collect();
     rows.sort_by_key(|r| r.0);
@@ -1326,8 +1336,18 @@ pub fn rows(f: &Function) -> Vec<(u64, u32)> {
             _ => out.push(r),
         }
     }
-    out.dedup_by(|b, a| a.1 == b.1 && file_at(f, a.0) == file_at(f, b.0) && f.prologue_end != Some(b.0));
+    let same_column = |a: u64, b: u64| [0, column_at(f, a)].contains(&column_at(f, b));
+    out.dedup_by(|b, a| {
+        let same = a.1 == b.1 && file_at(f, a.0) == file_at(f, b.0) && same_column(a.0, b.0);
+        same && f.prologue_end != Some(b.0)
+    });
     out
+}
+
+/// The column of the row of a function at an offset of its code; 0 when it
+/// is not known.
+fn column_at(f: &Function, at: u64) -> u32 {
+    f.columns.binary_search_by_key(&at, |c| c.0).map_or(0, |i| f.columns[i].1)
 }
 
 /// The file of the row of a function at an offset of its code

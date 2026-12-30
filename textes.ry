@@ -317,6 +317,7 @@ en = {
       "Done for ryvex ir build, ryvex cc and the rustc backend: each function is keyed by exactly what it reads."
       "Ephemeral by default: a session cache ends with the terminal, a ttl cache lives 7 days at most."
       "After cargo clean: 9.8 s of CPU instead of 12.9 s at -O2, and the same object, byte for byte."
+      "A C file that did not change is not compiled again: SQLite with -g in 0.6 s instead of 20.6."
     ] x: [
       "The rustc backend still lowers every item of a crate that changed."
       "Sharing between machines without a worker."
@@ -390,6 +391,7 @@ en = {
       "gdb shows what it shows for the same program built by clang -g, steps and backtraces included, tried on each target."
       "ryvex c++ -g and ryvex swiftc -g: the lines, the variables, the classes and the inlined calls of C++ and Swift, and those of any LLVM IR."
       "With the optimizer, each statement that still has code keeps its line, in the function that was inlined too."
+      "Rust without LLVM: the backtrace of a panic is the one of LLVM on five processors, lines and columns, and gdb shows the same variables."
     ] x: [
       "The values of optimized code the backend does not keep, and those at the entry of a call."
       "Windows, macOS and WebAssembly."
@@ -805,6 +807,7 @@ fr = {
       "Fait pour ryvex ir build, ryvex cc et le backend rustc : chaque fonction a pour clé exactement ce qu'elle lit."
       "Éphémère par défaut : un cache de session finit avec le terminal, un cache ttl vit 7 jours au plus."
       "Après cargo clean : 9,8 s de CPU au lieu de 12,9 s en -O2, et le même objet, octet pour octet."
+      "Un fichier C qui n'a pas changé n'est pas compilé à nouveau : SQLite avec -g en 0,6 s au lieu de 20,6."
     ] x: [
       "Le backend rustc abaisse encore chaque élément d'une crate qui a changé."
       "Le partage entre machines sans worker."
@@ -878,6 +881,7 @@ fr = {
       "gdb montre ce qu'il montre pour le même programme compilé par clang -g, pas et backtraces compris, essayés sur chaque cible."
       "ryvex c++ -g et ryvex swiftc -g : les lignes, les variables, les classes et les appels inlinés du C++ et de Swift, et ceux de tout IR LLVM."
       "Avec l'optimiseur, chaque instruction du source qui a encore du code garde sa ligne, dans une fonction inlinée aussi."
+      "Rust sans LLVM : la backtrace d'une panique est celle de LLVM sur cinq processeurs, lignes et colonnes, et gdb montre les mêmes variables."
     ] x: [
       "Les valeurs du code optimisé que le backend ne garde pas, et celles à l'entrée d'un appel."
       "Windows, macOS et WebAssembly."
@@ -1293,6 +1297,7 @@ es = {
       "Hecho para ryvex ir build, ryvex cc y el backend de rustc: cada función tiene por clave exactamente lo que lee."
       "Efímero por defecto: una caché de sesión termina con el terminal, una caché ttl vive 7 días como máximo."
       "Tras cargo clean: 9,8 s de CPU en lugar de 12,9 s en -O2, y el mismo objeto, byte a byte."
+      "Un archivo C que no cambió no se compila de nuevo: SQLite con -g en 0,6 s en lugar de 20,6."
     ] x: [
       "El backend de rustc sigue bajando cada elemento de una crate que cambió."
       "El reparto entre máquinas sin worker."
@@ -1366,6 +1371,7 @@ es = {
       "gdb muestra lo que muestra para el mismo programa compilado por clang -g, pasos y backtraces incluidos, probados en cada destino."
       "ryvex c++ -g y ryvex swiftc -g: las líneas, las variables, las clases y las llamadas integradas de C++ y Swift, y las de cualquier IR de LLVM."
       "Con el optimizador, cada sentencia que aún tiene código conserva su línea, también en una función integrada."
+      "Rust sin LLVM: la traza de un pánico es la de LLVM en cinco procesadores, líneas y columnas, y gdb muestra las mismas variables."
     ] x: [
       "Los valores del código optimizado que el backend no conserva, y los de la entrada de una llamada."
       "Windows, macOS y WebAssembly."

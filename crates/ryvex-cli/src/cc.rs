@@ -67,9 +67,10 @@ for its own architecture (by RYVEX for the Linux of another, below), or with
 Incremental builds: with a lifetime or a session, the store of RYVEX_HOME
 keeps what the front-end makes of each translation unit (under the key of
 its preprocessed tokens and the target: an edit of a comment changes
-nothing), the work of the optimizer on each function and the machine code
+nothing), its object, which a build that asks the same takes whole (but with
+--explain), the work of the optimizer on each function and the machine code
 of each function (every target: the ELF ones of 64 and 32 bits, macOS,
-Windows). An edit of one function compiles that
+Windows), with what -g tells of it. An edit of one function compiles that
 function again (and those it is inlined into); every object and executable
 is the same, byte for byte, as a clean build. `ryvex clean` destroys the
 store.
@@ -438,7 +439,7 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
     }
     // -g: the objects get the lines and the variables of the sources, where
     // the backend tells where they are.
-    let debug = line.debug && crate::cdebug::supported(target);
+    let debug = line.debug && ryvex_debug::marks::supported(target);
     if debug
         && line.stage == Stage::Link
         && (Some(opts.arch) != Arch::host() || Os::host() != Some(Os::Linux))
@@ -511,10 +512,17 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
                 return failed(&diags);
             }
         };
-        // An object is made by a worker, if one is free or holds it. What
-        // RYVEX links itself, without the C library, is made here.
+        let build = crate::incremental::build("cc", &name, target, opts.opt);
+        let opening = Opening { explain, summary: false, sweep: i == last, ..Opening::default() };
+        let mut incremental = Incremental::open(build, policy, opening);
+        // An object is that of an earlier build of the same unit, kept whole
+        // (but when the build is to say what each function becomes), or it
+        // is made by a worker, if one is free or holds it. What RYVEX links
+        // itself, without the C library, is made here.
         let object_alone = line.stage == Stage::Object && !link.as_ref().is_some_and(|r| r.direct);
-        if let Some(workers) = workers.as_ref().filter(|_| object_alone || system_link) {
+        let mut whole = None;
+        let keeps = incremental.keeps() && !explain && !with_tests;
+        if (keeps || workers.is_some()) && (object_alone || system_link) {
             let model = unit_model(model, target, &line, true);
             let position = ryvex_codegen::pic::Position {
                 tls: line.tls,
@@ -527,8 +535,18 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
                 linked: system_link,
                 hidden: line.hidden_by_default,
             };
-            if let Some(made) = crate::unit::make_c(workers, &pre, opts, asked, &name) {
-                let object = joined(assemble_part(&line, &made.assembly, &name)?, made.object, &name)?;
+            whole = if keeps { crate::unit::key_of_object(&pre, opts, &asked) } else { None };
+            let held = whole.as_ref().and_then(|key| incremental.kept(OBJECT, &[key.as_bytes()]));
+            let found = held.is_some();
+            let object = match (held, &workers) {
+                (Some(object), _) => Some(object),
+                (None, Some(workers)) => match crate::unit::make_c(workers, &pre, opts, &asked, &name) {
+                    Some(made) => Some(joined(assemble_part(&line, &made.assembly, &name)?, made.object, &name)?),
+                    None => None,
+                },
+                (None, None) => None,
+            };
+            if let Some(object) = object {
                 let mut rule_target = PathBuf::from(object_name(source, target));
                 if system_link {
                     objects.push(object);
@@ -538,12 +556,12 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
                         .map_err(|e| format!("cannot write {}: {e}", rule_target.display()))?;
                 }
                 write_rule(&line, source, &rule_target, &files, sources.len() == 1)?;
+                if found {
+                    incremental.finish_whole();
+                }
                 continue;
             }
         }
-        let build = crate::incremental::build("cc", &name, target, opts.opt);
-        let opening = Opening { explain, summary: false, sweep: i == last, ..Opening::default() };
-        let mut incremental = Incremental::open(build, policy, opening);
         let mut said = vec![];
         let front = front_end(pre, source, opts, &mut incremental, &mut said, debug);
         let (mut compiled, key, info) = match front {
@@ -555,6 +573,8 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
         for warning in &compiled.warnings {
             eprintln!("{warning}");
         }
+        // The next builds have the same to say of it: nothing.
+        let whole = whole.filter(|_| compiled.warnings.is_empty() && !compiled.unsaid);
         let mut key = key;
         if with_tests && alone {
             let runtime = ryvex_c::preprocess_unit_str("<tests>", ryvex_c::sanitize::RUNTIME, &tests);
@@ -640,7 +660,12 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
             };
             let _position = Positioned::new(for_the_system(position, target));
             if system_link {
-                objects.push(joined(part, object_of(&compiled, target, Some(&incremental), debug)?, &name)?);
+                let whole = whole.filter(|_| part.is_none());
+                let object = joined(part, object_of(&compiled, target, Some(&incremental), debug)?, &name)?;
+                if let Some(key) = whole {
+                    incremental.keep(OBJECT, &[key.as_bytes()], &object, &name);
+                }
+                objects.push(object);
             } else {
                 let object = line.stage == Stage::Object;
                 let default = match (object, target.os) {
@@ -670,6 +695,12 @@ fn by_ryvex(args: Vec<String>) -> Result<ExitCode, String> {
                     sysroot: line.sysroot.as_deref(),
                 };
                 unit.write(&out, &incremental)?;
+                if let Some(key) = whole
+                    && out.is_file()
+                {
+                    let object = std::fs::read(&out).map_err(|e| format!("cannot read {}: {e}", out.display()))?;
+                    incremental.keep(OBJECT, &[key.as_bytes()], &object, &name);
+                }
             }
         }
         write_rule(&line, source, &rule_target, &files, sources.len() == 1)?;
@@ -1298,6 +1329,10 @@ fn front_end(
     Ok((compiled, Some(key), None))
 }
 
+/// The object of a unit, kept whole for the builds that find the unit as it
+/// was ([`crate::unit::key_of_object`]).
+const OBJECT: &str = "c-object";
+
 /// What the optimizer made of the module of a unit: kept whole under the
 /// key of the unit, the level, the stack protector, what the square
 /// roots become, the rules of aliasing and whether loops are vectorized (the target is in the key), the module
@@ -1519,11 +1554,10 @@ fn object_of(
     debug: Debug,
 ) -> Result<Vec<u8>, String> {
     let _protection = protected(ryvex_codegen::branch_protection::current(), &c.module);
-    if let Some((info, optimized)) = debug {
-        return crate::cdebug::object(c, info, target, optimized);
-    }
-    let m = &c.module;
-    let compile = || crate::targets::compile_for(m, target, true).map_err(|e| e.0);
+    let compile = || match debug {
+        Some((info, optimized)) => crate::cdebug::object(c, info, target, optimized),
+        None => crate::targets::compile_for(&c.module, target, true).map_err(|e| e.0),
+    };
     incremental.map_or_else(compile, |i| i.run(compile))
 }
 

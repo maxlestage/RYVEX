@@ -267,6 +267,84 @@ fn c_edits_recompile_only_what_they_touch_macos_and_windows() {
     }
 }
 
+/// With `-g`, what a debugger is told of the code of each function is kept
+/// with it: the objects are those of clean builds, the code of what did not
+/// change is taken again, and a line added above it compiles nothing.
+#[test]
+fn c_edits_recompile_only_what_they_touch_with_debug_information() {
+    for arch in ["x86_64", "aarch64", "riscv64", "i686", "armv7", "s390x"] {
+        let dir = TempDir::new(&format!("debug-{arch}"));
+        let d = &dir.0;
+        let home = d.join("home");
+        for level in ["-O0", "-O2"] {
+            let args = ["--target", arch, level, "-c", "-g"];
+            write_program(d, 7, 4);
+            // The code of a build without -g is not taken: it has no map.
+            both(d, &home, &args[..4], "plain.o");
+            let err = both(d, &home, &args, "first.o");
+            let (reused, compiled) = reuse_counts(&err, "prog.c");
+            assert!(reused == 0 && compiled >= FUNCTIONS, "{arch} {level}: {err}");
+            let err = both(d, &home, &args, "again.o");
+            assert_eq!(reuse_counts(&err, "prog.c"), (compiled, 0), "{arch} {level}: {err}");
+            write_program(d, 9, 4);
+            let err = both(d, &home, &args, "edited.o");
+            assert!(reuse_counts(&err, "prog.c").1 <= 3, "{arch} {level}: {err}");
+            write_program(d, 7, 4);
+            let source = std::fs::read_to_string(d.join("prog.c")).unwrap();
+            std::fs::write(d.join("prog.c"), format!("// a line\n{source}")).unwrap();
+            let err = both(d, &home, &args, "moved.o");
+            assert_eq!(reuse_counts(&err, "prog.c"), (compiled, 0), "{arch} {level}: {err}");
+            let moved = |o: &str| std::fs::read(d.join(o)).unwrap();
+            assert!(moved("moved.o") != moved("again.o"), "{arch} {level}: the lines did not move");
+        }
+    }
+}
+
+/// The object of a unit that did not change is taken whole, the optimizer
+/// not run (it would tell its times); not that of other options, nor, with
+/// `-g`, that of other lines.
+#[test]
+fn an_object_is_kept_whole() {
+    let dir = TempDir::new("whole");
+    let d = &dir.0;
+    let home = d.join("home");
+    write_program(d, 7, 4);
+    let build = |options: &str, keep: bool, out: &str| {
+        let mut words = vec!["cc", "prog.c", "-c", "-O2", "-o", out];
+        words.extend(options.split_whitespace());
+        words.extend(keep.then_some(["--cache", "ttl=10m"]).into_iter().flatten());
+        let mut c = Command::new(env!("CARGO_BIN_EXE_ryvex"));
+        c.args(&words).current_dir(d).env("RYVEX_HOME", &home).env("RYVEX_TIME_PASSES", "1");
+        let done = c.env_remove("RYVEX_CACHE").env_remove("RYVEX_EXPLAIN").output().unwrap();
+        let said = String::from_utf8_lossy(&done.stderr).into_owned();
+        assert!(done.status.success(), "{words:?}: {said}");
+        (std::fs::read(d.join(out)).unwrap(), said)
+    };
+    // Whether the optimizer ran, for an object that is the one of a clean build.
+    let optimized = |options: &str| {
+        let (kept, said) = build(options, true, "kept.o");
+        assert!(kept == build(options, false, "clean.o").0, "{options}: another object");
+        !said.is_empty()
+    };
+    let all = ["", "-g", "-fPIC", "-fno-strict-aliasing", "-fsanitize=undefined", "--target aarch64", "-DSCALE=11"];
+    // The module optimized without `-fPIC` is the one with it.
+    for options in all {
+        assert_eq!(optimized(options), options != "-fPIC", "{options}");
+    }
+    for options in all {
+        assert!(!optimized(options), "{options}");
+    }
+    // A line more: the places that `-g` and the checks tell are others.
+    let source = std::fs::read_to_string(d.join("prog.c")).unwrap();
+    std::fs::write(d.join("prog.c"), format!("// a line\n{source}")).unwrap();
+    for options in all {
+        let places = options == "-g" || options == "-fsanitize=undefined";
+        assert_eq!(optimized(options), places, "{options}");
+    }
+    write_program(d, 9, 4);
+    assert!(optimized("") && optimized("-g"));
+}
+
 /// Another target does not take the work of the first: the same unit for
 /// RISC-V 64 after x86-64 is the clean build of RISC-V 64.
 #[test]

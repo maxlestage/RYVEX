@@ -1236,7 +1236,26 @@ b11:
   trap
 }
 "#;
-    let module = ryvex_ir::parse::module(text).unwrap();
+    let bare = ryvex_ir::parse::module(text).unwrap();
+    // The same with what a debugger is told of it: the lines, and the marks.
+    let mut marked = bare.clone();
+    for f in &mut marked.functions {
+        for (i, d) in f.insts.iter_mut().enumerate() {
+            d.site = ryvex_ir::Site { line: i as u32 + 10, scope: 0 };
+        }
+        for b in f.block_ids().collect::<Vec<_>>() {
+            f.block_mut(b).site = ryvex_ir::Site { line: b.0 + 500, scope: 0 };
+        }
+        let first = f.block(f.entry()).insts.iter().position(|&v| !matches!(f.inst(v), ryvex_ir::Inst::Param(_)));
+        let mark = f.add_inst(ryvex_ir::Inst::Debug(1, ryvex_ir::DebugValue::Declared), None);
+        f.block_mut(ryvex_ir::Block(0)).insts.insert(first.unwrap(), mark);
+    }
+    let lines = |m: &ryvex_ir::Module| -> Vec<u32> {
+        let of = |f: &ryvex_ir::Function| -> Vec<u32> {
+            f.insts.iter().map(|d| d.site.line).chain(f.blocks.iter().map(|b| b.site.line)).collect()
+        };
+        m.functions.iter().flat_map(of).collect()
+    };
     let worker = Worker::start();
     let workers = |address: &str| {
         let options = ryvex_remote::frame::take_options(&mut vec!["--workers".into(), address.into()]).unwrap();
@@ -1245,24 +1264,40 @@ b11:
     let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
     for (name, backend) in [("x86_64-linux", &ryvex_x64::X64 as &dyn Backend), ("aarch64-linux", &ryvex_a64::A64)] {
         let target = Target::parse(name).unwrap();
-        for (level, of) in [(0, ryvex_opt::Level::O0), (2, ryvex_opt::Level::O2)] {
+        let levels = [(0, ryvex_opt::Level::O0), (2, ryvex_opt::Level::O2)];
+        for ((level, of), mapped) in levels.into_iter().flat_map(|l| [(l, false), (l, true)]) {
             let _layout = layout::scoped(layout::for_build(level).unwrap());
+            let module = if mapped { &marked } else { &bare };
             for model in [pic::Model::Static, pic::Model::Pic] {
                 pic::with(pic::Position::new(model, ["kept".to_string()]), || {
+                    // The object, and what is told of its code.
                     let compiled = |m: &ryvex_ir::Module| {
+                        if mapped {
+                            let mut maps = vec![];
+                            let compile = |m: &ryvex_ir::Module| backend.compile(m);
+                            let write = |_: &ryvex_codegen::Object, all: &[ryvex_codegen::srcmap::FunctionMap]| {
+                                maps = all.to_vec();
+                                vec![]
+                            };
+                            let object = ryvex_debug::marks::object_with(m, target, &compile, write).unwrap();
+                            assert_eq!(maps.len(), m.functions.len());
+                            return (object, maps);
+                        }
                         let object = backend.compile(m).unwrap();
-                        ryvex_codegen::elf::write_object(&object).unwrap()
+                        (ryvex_codegen::elf::write_object(&object).unwrap(), vec![])
                     };
                     let mut here = module.clone();
                     ryvex_opt::optimize_for(&mut here, of, target.arch.data_layout());
                     let local = compiled(&here);
                     let by = |address: &str| {
-                        ryvex_remote::module::compile(&workers(address), &module, target, level, true, "a crate")
+                        ryvex_remote::module::compile(&workers(address), module, target, level, true, mapped, "a crate")
                     };
                     // Made, then held.
                     for _ in 0..2 {
                         let (there, code) = by(&worker.address).expect("the worker compiles it");
                         assert_eq!(there.to_string(), here.to_string(), "{name} -O{level}");
+                        assert_eq!(lines(&there), lines(&here), "{name} -O{level}");
+                        assert_eq!(lines(&there).iter().any(|&l| l > 0), mapped, "{name} -O{level}");
                         let code = std::rc::Rc::new(code);
                         let object = ryvex_ir::reuse::with(code.clone(), || compiled(&there));
                         assert_eq!(code.missed(), 0, "{name} -O{level}");
@@ -1275,7 +1310,7 @@ b11:
     }
     // Another build of RYVEX, and a request that is not whole.
     let target = Target::parse("x86_64-linux").unwrap();
-    let mut unit = ryvex_remote::module::ModuleUnit::new(&module, target, 2, true);
+    let mut unit = ryvex_remote::module::ModuleUnit::new(&marked, target, 2, true, true);
     assert!(unit.origin.check().is_ok());
     let bytes = unit.to_bytes();
     assert_eq!(ryvex_remote::module::ModuleUnit::from_bytes(&bytes), Ok(unit.clone()));

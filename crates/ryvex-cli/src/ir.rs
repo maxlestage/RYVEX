@@ -10,6 +10,19 @@ use ryvex_codegen::{Arch, Os, Target};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+/// The object of a module of LLVM IR with the debugging information of its
+/// metadata.
+fn with_metadata(
+    module: &ryvex_ir::Module,
+    info: &ryvex_llvm::debug::DebugInfo,
+    target: Target,
+    optimized: bool,
+) -> Result<Vec<u8>, String> {
+    let producer = format!("RYVEX ryvex ir {}", env!("CARGO_PKG_VERSION"));
+    let compile = |m: &ryvex_ir::Module| crate::targets::compile_functions(m, target);
+    ryvex_debug::metadata::object(module, info, target, optimized, &producer, &compile)
+}
+
 pub const HELP: &str = "\
 ryvex ir: the RYVEX toolchain on files of the IR (.ry-ir)
 
@@ -902,7 +915,7 @@ fn build_by_ryvex(
     let for_a_build = FOR_A_BUILD.get();
     let explain = crate::incremental::take_explain(&mut args) && !for_a_build;
     let mut policy = crate::incremental::take_policy(&mut args)?;
-    if debug {
+    if debug && !is_llvm(file) {
         // The lines of the text are part of what -g makes: nothing is kept.
         policy.retention = ryvex_cache::Retention::Ephemeral;
     }
@@ -1084,7 +1097,7 @@ fn build_by_ryvex(
     let mut m = if file.ends_with(".wasm") && arch != ryvex_codegen::Arch::Wasm32 {
         read_wasm(file, &wasm_program_options(object, arch, os))?
     } else if is_llvm(file) {
-        let wanted = debug && crate::cdebug::supported(target);
+        let wanted = debug && ryvex_debug::marks::supported(target);
         let mut imported = read_llvm(file, target, wanted.then_some(level))?;
         debug_info = imported.debug;
         if for_a_build && (!imported.assembly.is_empty() || debug && debug_info.is_none()) {
@@ -1262,7 +1275,7 @@ fn build_by_ryvex(
         } else {
             let compile = || {
                 let bytes = match &debug_info {
-                    Some(info) => crate::irdebug::object(&m, info, target, level != ryvex_opt::Level::O0)?,
+                    Some(info) => with_metadata(&m, info, target, level != ryvex_opt::Level::O0)?,
                     None => crate::targets::compile_for(&m, target, true).map_err(|e| e.0)?,
                 };
                 crate::cc::joined(part.take(), bytes, file)
@@ -1324,7 +1337,7 @@ fn build_by_ryvex(
             None => with_lines()?,
         }
     } else if let Some(info) = &debug_info {
-        let bytes = incremental.run(|| crate::irdebug::object(&m, info, target, level != ryvex_opt::Level::O0))?;
+        let bytes = incremental.run(|| with_metadata(&m, info, target, level != ryvex_opt::Level::O0))?;
         crate::cc::joined(part.take(), bytes, file)?
     } else if is_llvm(file) && !linux {
         // What the module calls with variable arguments is in the keys of

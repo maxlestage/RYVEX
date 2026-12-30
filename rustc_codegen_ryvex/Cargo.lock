@@ -10,8 +10,10 @@ dependencies = [
  "ryvex-asm",
  "ryvex-cache",
  "ryvex-codegen",
+ "ryvex-debug",
  "ryvex-ir",
  "ryvex-la64",
+ "ryvex-llvm",
  "ryvex-opt",
  "ryvex-ppc64",
  "ryvex-remote",
@@ -51,6 +53,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ryvex-debug"
+version = "0.6.0"
+dependencies = [
+ "ryvex-codegen",
+ "ryvex-ir",
+ "ryvex-llvm",
+ "ryvex-x64",
+]
+
+[[package]]
 name = "ryvex-ir"
 version = "0.6.0"
 
@@ -58,6 +70,15 @@ version = "0.6.0"
 name = "ryvex-la64"
 version = "0.6.0"
 dependencies = [
+ "ryvex-codegen",
+ "ryvex-ir",
+]
+
+[[package]]
+name = "ryvex-llvm"
+version = "0.6.0"
+dependencies = [
+ "ryvex-asm",
  "ryvex-codegen",
  "ryvex-ir",
 ]

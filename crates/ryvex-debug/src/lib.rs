@@ -1,6 +1,6 @@
 //! The RYVEX debugger.
 //!
-//! Three parts:
+//! Four parts:
 //!
 //! - [`Debugger`]: source-level debugging of a `.ry-ir` file on the reference
 //!   interpreter, driven by a line-oriented command protocol (`break`, `run`,
@@ -23,6 +23,10 @@
 //!   `.debug_loclists`), the variables of the unit and their C types, and
 //!   `.debug_frame` for the objects without `.eh_frame`, with the
 //!   relocations the linker of the system resolves.
+//! - [`metadata`]: the debugging information of the metadata of LLVM IR, or of
+//!   a front-end that writes the same, with the places of the code of RYVEX.
+//!   It and `ryvex cc -g` read the marks for a debugger that the optimizer
+//!   keeps in the functions the same way ([`marks`]).
 //!
 //! [`lines`] finds the line of every instruction in the text, which the parser
 //! of the IR does not keep.
@@ -31,6 +35,8 @@ pub mod dwarf;
 pub mod elf;
 pub mod engine;
 pub mod lines;
+pub mod marks;
+pub mod metadata;
 pub mod native;
 pub mod object;
 pub mod session;

@@ -706,6 +706,15 @@ impl<'a> Incremental<'a> {
         }
     }
 
+    /// Ends a build that took its whole output from the store: what the last
+    /// one said of its functions stays; the store is swept as at the end of
+    /// the others.
+    pub fn finish_whole(self) {
+        if self.opening.sweep {
+            self.store.sweep_if_due(&self.policy, crate::now(), crate::store::SWEEP_EVERY);
+        }
+    }
+
     /// Ends the build: keeps the fingerprints for the next one, says what
     /// was reused, sweeps the store (when it was not swept in the last
     /// minute, and [`Opening::sweep`] asks it).

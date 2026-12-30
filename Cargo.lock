@@ -111,6 +111,7 @@ dependencies = [
  "ryvex-codegen",
  "ryvex-ir",
  "ryvex-la64",
+ "ryvex-llvm",
  "ryvex-mips64",
  "ryvex-ppc64",
  "ryvex-rv32",

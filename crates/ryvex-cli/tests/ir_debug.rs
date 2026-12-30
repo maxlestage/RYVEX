@@ -579,7 +579,8 @@ fn nothing_is_shown_that_the_module_does_not_say() {
     }
 }
 
-/// An object kept by a build without `-g` does not answer one with it.
+/// Code kept by a build without `-g` does not answer one with it, whose
+/// second build takes the code of the first and what a debugger is told.
 #[test]
 fn a_kept_object_is_not_taken_for_one_with_information() {
     let dir = TempDir::new("kept");
@@ -595,6 +596,11 @@ fn a_kept_object_is_not_taken_for_one_with_information() {
     let plain = std::fs::read(build("", "a.o")).unwrap();
     assert!(section(&build("-g", "b.o"), ".debug_info").is_some());
     assert_eq!(std::fs::read(build("", "c.o")).unwrap(), plain);
+    let words = "ir build hand.ll -O2 --object --cache ttl=1h --explain -g -o d.o";
+    let mut c = Command::new(RYVEX);
+    let done = c.args(words.split_whitespace()).current_dir(dir).env("RYVEX_HOME", dir.join("cache")).output().unwrap();
+    assert!(text(&done).contains(" reused, 0 compiled"), "{}", text(&done));
+    assert!(std::fs::read(dir.join("d.o")).unwrap() == std::fs::read(dir.join("b.o")).unwrap());
 }
 
 /// Types that are made of themselves, that lead nowhere, that are a hundred

@@ -5,7 +5,7 @@
 //!
 //! The importer puts in the functions the marks for a debugger of `ryvex cc
 //! -g` ([`ryvex_llvm::debug`]), and the places of the variables and of the
-//! inlined calls are found from them the same way ([`crate::cdebug`]).
+//! inlined calls are found from them the same way ([`crate::marks`]).
 //! Without the optimizer, each instruction is on the line LLVM gives it, in
 //! the file of its scope; with it, a function has the line of its name, the
 //! calls their own, and the code of an inlined call the line of the function
@@ -23,11 +23,11 @@
 //! here. The metadata is read as it comes, cycles, missing nodes and all:
 //! what cannot be read is left out.
 
-use crate::cdebug::{self, Places, ROW_CALL, ROW_END, ROW_START, Row, Track};
+use crate::marks::{self, Compile, Places, ROW_CALL, ROW_END, ROW_START, Row, Settled, Track};
+use crate::object as dw;
+use crate::tree::{Attr, Entry, EntryId};
 use ryvex_codegen::Target;
 use ryvex_codegen::srcmap::{FunctionMap, Loc, Origin};
-use ryvex_debug::object as dw;
-use ryvex_debug::tree::{Attr, Entry, EntryId};
 use ryvex_ir::{
     DEBUG_CALL_MARK, DEBUG_SCOPE_MARK, DebugValue, Function, Inst, Type, Value, debug_var, debug_var_parts,
 };
@@ -108,16 +108,23 @@ const FRAME_BASE: &[u8] = &[0x9c];
 /// The object of a module of LLVM IR compiled for `target`, with the
 /// debugging information of its metadata. `optimized`: the module went
 /// through the optimizer.
-pub fn object(module: &ryvex_ir::Module, info: &DebugInfo, target: Target, optimized: bool) -> Result<Vec<u8>, String> {
-    let format = cdebug::format(target);
-    cdebug::object_with(module, target, |obj, maps| {
+pub fn object(
+    module: &ryvex_ir::Module,
+    info: &DebugInfo,
+    target: Target,
+    optimized: bool,
+    producer: &str,
+    compile: Compile,
+) -> Result<Vec<u8>, String> {
+    let format = marks::format(target);
+    marks::object_with(module, target, compile, |obj, maps| {
         let mut w = Writer::new(info, module, format, optimized);
         // The map of each function: the last made, if one was compiled
         // again.
         let of_name: HashMap<(&str, u64), &FunctionMap> =
             maps.iter().map(|m| ((m.name.as_str(), m.size as u64), m)).collect();
         let functions: HashMap<&str, &Function> = module.functions.iter().map(|f| (f.name.as_str(), f)).collect();
-        let parts = cdebug::parts(module, obj);
+        let parts = marks::parts(module, obj);
         let mut last: Option<Described> = None;
         for compiled in &obj.functions {
             let size = compiled.code.len() as u64;
@@ -142,9 +149,9 @@ pub fn object(module: &ryvex_ir::Module, info: &DebugInfo, target: Target, optim
         let unit = dw::Unit {
             files: w.files.names,
             dir: w.files.dir,
-            producer: format!("RYVEX ryvex ir {}", env!("CARGO_PKG_VERSION")),
+            producer: producer.to_string(),
             functions: w.lines,
-            code: cdebug::pieces(obj),
+            code: marks::pieces(obj),
             ..Default::default()
         };
         unit.write_tree(format, w.language, &w.entries)
@@ -282,7 +289,7 @@ const DEPTH: usize = 256;
 struct Writer<'a> {
     info: &'a DebugInfo,
     meta: &'a Metadata,
-    format: ryvex_debug::dwarf::Format,
+    format: crate::dwarf::Format,
     optimized: bool,
     language: u16,
     files: Files,
@@ -317,7 +324,7 @@ impl<'a> Writer<'a> {
     fn new(
         info: &'a DebugInfo,
         module: &'a ryvex_ir::Module,
-        format: ryvex_debug::dwarf::Format,
+        format: crate::dwarf::Format,
         optimized: bool,
     ) -> Writer<'a> {
         let meta: &Metadata = &info.metadata;
@@ -632,7 +639,7 @@ impl<'a> Writer<'a> {
                     // The offset of the base is in the table of the class,
                     // before the place its pointer gives.
                     let mut expr = vec![0x12, 0x06, 0x10];
-                    ryvex_debug::dwarf::uleb(&mut expr, offset);
+                    crate::dwarf::uleb(&mut expr, offset);
                     expr.extend([0x1c, 0x06, 0x22]);
                     self.set(e, at::DATA_MEMBER_LOCATION, Attr::Expr(expr));
                     self.set(e, at::VIRTUALITY, Attr::Unsigned(1));
@@ -771,7 +778,7 @@ impl<'a> Writer<'a> {
             self.set(e, at::VIRTUALITY, Attr::Unsigned(*n));
             // Its place in the table of its class: DW_OP_constu.
             let mut expr = vec![0x10];
-            ryvex_debug::dwarf::uleb(&mut expr, node.number("virtualIndex"));
+            crate::dwarf::uleb(&mut expr, node.number("virtualIndex"));
             self.set(e, at::VTABLE_ELEM_LOCATION, Attr::Expr(expr));
             if let Some(class) = node.node("containingType").and_then(|c| self.type_of(c)) {
                 self.set(e, at::CONTAINING_TYPE, Attr::Entry(class));
@@ -883,7 +890,7 @@ impl<'a> Writer<'a> {
             ([("DW_OP_constu" | "DW_OP_consts", n), ("DW_OP_stack_value", _)], _) if n.len() == 1 => {
                 var.node("type").and_then(|t| self.size_of(t)).filter(|s| matches!(s, 1..=8)).map(|size| {
                     let mut e = vec![0x9e];
-                    ryvex_debug::dwarf::uleb(&mut e, size);
+                    crate::dwarf::uleb(&mut e, size);
                     let bytes = &n[0].to_le_bytes()[..size as usize];
                     if self.format.big_endian {
                         e.extend(bytes.iter().rev());
@@ -1006,35 +1013,36 @@ impl<'a> Writer<'a> {
         let info = self.info;
         let subprogram = info.bodies[body].subprogram;
         let (file, line) = self.place_of(subprogram);
-        let mut rows: Vec<Row> = vec![(0, i32::MIN, file, line)];
+        let mut rows: Vec<Row> = vec![(0, i32::MIN, file, line, 0)];
         let prologue_end = if self.optimized {
             self.lines_of_calls(f, map, &mut rows);
-            cdebug::body_start(f, map)
+            marks::body_start(f, map)
         } else {
             self.lines_of_places(f, map, &mut rows)
         };
         if let Some(at) = prologue_end
             && !rows.iter().any(|r| r.0 == at)
         {
-            rows.push((at, i32::MIN, file, line));
+            rows.push((at, i32::MIN, file, line, 0));
         }
-        let tracks = cdebug::tracks(f, map, prologue_end);
+        let tracks = marks::tracks(f, map, prologue_end);
         if self.optimized {
             let files: Vec<Option<u32>> = (0..=f.inlined.len() as u32)
                 .map(|s| Some(self.place_of(self.info.bodies[self.body_of(f, s)?].subprogram).0))
                 .collect();
-            rows.extend(cdebug::kept_rows(f, map, prologue_end, &tracks, |s| files.get(s as usize).copied()?));
+            rows.extend(marks::kept_rows(f, map, prologue_end, &tracks, |s| files.get(s as usize).copied()?));
         }
         let pointer = self.format.address_size as u64;
         let place = Places { f, map, format: self.format, pointer };
         let mut cx = Compiled::new(f, map, tracks, place);
         let (params, locals, scopes, inlined) = self.contents(&mut cx, 0, body, None, 0, &mut rows);
-        let (rows, files) = cdebug::settled_rows(rows, file);
+        let Settled { rows, columns, files } = marks::settled_rows(rows, file);
         let code = dw::Function {
             symbol: f.name.clone(),
             file,
             size: map.size as u64,
             rows,
+            columns,
             prologue_end,
             params,
             locals,
@@ -1102,7 +1110,7 @@ impl<'a> Writer<'a> {
             }
             let file = self.meta.node(place.scope).and_then(|s| s.node("file"));
             let Some(file) = self.files.of(self.meta, file) else { continue };
-            rows.push((at as u64, 0, file, place.line));
+            rows.push((at as u64, 0, file, place.line, place.column));
             start = Some(start.map_or(at as u64, |s: u64| s.min(at as u64)));
         }
         start.filter(|&at| at < map.size as u64)
@@ -1111,12 +1119,14 @@ impl<'a> Writer<'a> {
     /// The rows of the calls of a function the optimizer changed: each that
     /// has the mark of its place.
     fn lines_of_calls(&mut self, f: &Function, map: &FunctionMap, rows: &mut Vec<Row>) {
-        let mut sites: HashMap<Value, (u32, u32)> = HashMap::new();
+        let mut sites: HashMap<Value, (u32, u32, u32)> = HashMap::new();
         for b in &f.blocks {
             let mut last = None;
             for &v in &b.insts {
                 match f.inst(v) {
-                    Inst::Debug(var, DebugValue::Line(line, _)) => last = Some((debug_var_parts(*var).0, *line)),
+                    Inst::Debug(var, DebugValue::Line(line, column)) => {
+                        last = Some((debug_var_parts(*var).0, *line, *column));
+                    }
                     inst if inst.is_call() => {
                         if let Some(site) = last.take() {
                             sites.insert(v, site);
@@ -1128,11 +1138,11 @@ impl<'a> Writer<'a> {
         }
         for &(at, origin) in &map.places {
             if let Origin::Inst(v) = origin
-                && let Some((scope, line)) = sites.remove(&v).filter(|s| s.1 > 0)
+                && let Some((scope, line, column)) = sites.remove(&v).filter(|s| s.1 > 0)
                 && let Some(body) = self.body_of(f, scope)
             {
                 let file = self.place_of(self.info.bodies[body].subprogram).0;
-                rows.push((at as u64, ROW_CALL, file, line));
+                rows.push((at as u64, ROW_CALL, file, line, column));
             }
         }
     }
@@ -1166,8 +1176,8 @@ impl<'a> Writer<'a> {
             match info.bodies[body].numbered.get(n as usize) {
                 Some(Numbered::Block(block)) => {
                     let track = cx.tracks.get(&var).map(|t| t.iter().map(|s| (s.0, s.1)).collect());
-                    let ranges = cdebug::merged(track.unwrap_or_default());
-                    let ranges = within.map(|w| cdebug::intersect(&ranges, w)).unwrap_or(ranges);
+                    let ranges = marks::merged(track.unwrap_or_default());
+                    let ranges = within.map(|w| marks::intersect(&ranges, w)).unwrap_or(ranges);
                     blocks.insert(*block, ranges);
                 }
                 Some(Numbered::Variable(v)) => {
@@ -1189,7 +1199,7 @@ impl<'a> Writer<'a> {
                 (dw::Location::List(list), Some(within)) => dw::Location::List(
                     list.into_iter()
                         .flat_map(|(a, z, e)| {
-                            cdebug::intersect(&[(a, z)], within).into_iter().map(move |(a, z)| (a, z, e.clone()))
+                            marks::intersect(&[(a, z)], within).into_iter().map(move |(a, z)| (a, z, e.clone()))
                         })
                         .collect(),
                 ),
@@ -1228,8 +1238,8 @@ impl<'a> Writer<'a> {
         for call in std::mem::take(&mut cx.calls[k]) {
             let Some(callee) = self.body_of(cx.f, call as u32) else { continue };
             let track = debug_var(call as u32, DEBUG_SCOPE_MARK).and_then(|m| cx.tracks.get(&m));
-            let ranges = cdebug::merged(track.map(|t| t.iter().map(|s| (s.0, s.1)).collect()).unwrap_or_default());
-            let ranges = within.map(|w| cdebug::intersect(&ranges, w)).unwrap_or(ranges);
+            let ranges = marks::merged(track.map(|t| t.iter().map(|s| (s.0, s.1)).collect()).unwrap_or_default());
+            let ranges = within.map(|w| marks::intersect(&ranges, w)).unwrap_or(ranges);
             if ranges.is_empty() {
                 continue;
             }
@@ -1240,9 +1250,9 @@ impl<'a> Writer<'a> {
             if self.optimized {
                 let (file, line) = self.place_of(subprogram);
                 for &(from, to) in &ranges {
-                    rows.push((from, ROW_START.saturating_add(depth), file, line));
+                    rows.push((from, ROW_START.saturating_add(depth), file, line, 0));
                     if to < cx.map.size as u64 && call_line > 0 {
-                        rows.push((to, ROW_END - depth, call_file, call_line));
+                        rows.push((to, ROW_END - depth, call_file, call_line, call_column));
                     }
                 }
             }
@@ -1259,7 +1269,7 @@ impl<'a> Writer<'a> {
                 inlined,
             });
         }
-        let inlined = cdebug::nested(&mut scopes, calls);
+        let inlined = marks::nested(&mut scopes, calls);
         (params.into_iter().map(|p| p.1).collect(), locals, scopes, inlined)
     }
 
@@ -1310,7 +1320,7 @@ impl<'a> Writer<'a> {
             };
             for c in inside.get(&Some(b)).into_iter().flatten() {
                 if let Some(mut inner) = made.remove(c) {
-                    cdebug::cut_scope(&mut inner, &scope.ranges);
+                    marks::cut_scope(&mut inner, &scope.ranges);
                     scope.scopes.push(inner);
                 }
             }
@@ -1330,7 +1340,7 @@ impl<'a> Writer<'a> {
         {
             // In its slot over the whole function.
             return match cx.place.map.slots.iter().find(|s| s.value == slot) {
-                Some(slot) => match address(cdebug::in_slot(slot), &form.ops) {
+                Some(slot) => match address(marks::in_slot(slot), &form.ops) {
                     Some(e) => dw::Location::Expr(e),
                     None => dw::Location::None,
                 },
@@ -1519,7 +1529,7 @@ fn is_type(kind: &str) -> bool {
 }
 
 /// A variable of the lists the blocks and the inlined calls are made of
-/// ([`crate::cdebug::nested`]): its number among those of the function.
+/// ([`crate::marks::nested`]): its number among those of the function.
 fn placeholder(n: usize) -> dw::Variable {
     dw::Variable {
         name: String::new(),
@@ -1551,12 +1561,13 @@ impl Described {
             (&mut self.code.params, std::mem::take(&mut part.code.params)),
             (&mut self.code.locals, std::mem::take(&mut part.code.locals)),
         ] {
+            let own = list.len();
             for v in theirs {
                 let Local { node, location } = &mut part.variables[v.ty];
-                match list.iter().find(|x| self.variables[x.ty].node == *node) {
+                match list[..own].iter().find(|x| self.variables[x.ty].node == *node) {
                     Some(x) => {
                         let location = std::mem::replace(location, dw::Location::None);
-                        cdebug::join_location(&mut self.variables[x.ty].location, size, location, by, more);
+                        marks::join_location(&mut self.variables[x.ty].location, size, location, by, more);
                     }
                     None => list.push(placeholder(first + v.ty)),
                 }
@@ -1576,10 +1587,10 @@ impl Described {
         }
         renumber(&mut part.code.scopes, &mut part.code.inlined, first);
         for local in &mut part.variables {
-            cdebug::move_location(&mut local.location, by);
+            marks::move_location(&mut local.location, by);
         }
         self.variables.append(&mut part.variables);
-        cdebug::join(&mut self.code, part.code, by);
+        marks::join(&mut self.code, part.code, by);
     }
 }
 
@@ -1642,7 +1653,7 @@ impl Compiled<'_> {
             match (form.holds, what) {
                 (Holds::Slot, Some(DebugValue::Addr(slot))) => {
                     let slot = self.map.slots.iter().find(|s| s.value == slot);
-                    let e = slot.and_then(|s| address(cdebug::in_slot(s), &form.ops));
+                    let e = slot.and_then(|s| address(marks::in_slot(s), &form.ops));
                     out.extend(e.map(|e| (from, to, e)));
                 }
                 // The slot is in values: the variable is each, or is at the
@@ -1694,9 +1705,9 @@ impl Compiled<'_> {
         let mut out = vec![];
         for (a, z, loc) in self.place.of_value(v, from, to) {
             let start = match loc {
-                Loc::Reg(n) => ryvex_debug::dwarf::in_memory(n, 0),
+                Loc::Reg(n) => crate::dwarf::in_memory(n, 0),
                 Loc::Mem(n, offset) => {
-                    let mut e = ryvex_debug::dwarf::in_memory(n, offset);
+                    let mut e = crate::dwarf::in_memory(n, offset);
                     // DW_OP_deref_size
                     e.extend([0x94, bytes as u8]);
                     e
@@ -1738,7 +1749,7 @@ fn address(start: Vec<u8>, ops: &[(String, Vec<u64>)]) -> Option<Vec<u8>> {
 /// the bits known of what they give. An operation gives the low bits of its
 /// result from those of its operands.
 fn operations(mut e: Vec<u8>, ops: &[(String, Vec<u64>)], bits: u64, most: u64) -> Option<(Vec<u8>, u64)> {
-    use ryvex_debug::dwarf::{sleb, uleb};
+    use crate::dwarf::{sleb, uleb};
     let (mut bits, mut signed, mut stacked) = (bits, false, 1);
     for (op, numbers) in ops {
         match op.as_str() {
@@ -1839,11 +1850,11 @@ fn in_parts(mut parts: Vec<Part>, size: u64) -> Vec<(u64, u64, Vec<u8>)> {
             sound &= p.0 >= at;
             if p.0 > at {
                 e.push(DW_OP_PIECE);
-                ryvex_debug::dwarf::uleb(&mut e, p.0 - at);
+                crate::dwarf::uleb(&mut e, p.0 - at);
             }
             e.extend_from_slice(&r.2);
             e.push(DW_OP_PIECE);
-            ryvex_debug::dwarf::uleb(&mut e, p.1);
+            crate::dwarf::uleb(&mut e, p.1);
             at = p.0 + p.1;
         }
         if e.is_empty() || !sound {
@@ -1851,7 +1862,7 @@ fn in_parts(mut parts: Vec<Part>, size: u64) -> Vec<(u64, u64, Vec<u8>)> {
         }
         if at < size {
             e.push(DW_OP_PIECE);
-            ryvex_debug::dwarf::uleb(&mut e, size - at);
+            crate::dwarf::uleb(&mut e, size - at);
         }
         match out.last_mut() {
             Some(last) if last.1 == w[0] && last.2 == e => last.1 = w[1],
@@ -1862,3 +1873,39 @@ fn in_parts(mut parts: Vec<Part>, size: u64) -> Vec<(u64, u64, Vec<u8>)> {
 }
 
 const DW_OP_PIECE: u8 = 0x93;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A part of a function with several variables that the function does not
+    /// have, and one that both have.
+    #[test]
+    fn the_variables_of_a_part_are_joined() {
+        let described = |nodes: &[u32], at: u64| Described {
+            subprogram: NodeId(0),
+            code: dw::Function {
+                size: 16,
+                locals: (0..nodes.len()).map(placeholder).collect(),
+                rows: vec![(0, 3)],
+                columns: vec![(0, 7)],
+                ..Default::default()
+            },
+            variables: nodes
+                .iter()
+                .map(|&n| Local { node: NodeId(n), location: dw::Location::List(vec![(at, at + 4, vec![n as u8])]) })
+                .collect(),
+        };
+        let mut whole = described(&[1, 2], 0);
+        whole.join(described(&[3, 2, 4], 8), 16);
+        let locals: Vec<(u32, &dw::Location)> =
+            whole.code.locals.iter().map(|v| (whole.variables[v.ty].node.0, &whole.variables[v.ty].location)).collect();
+        let list =
+            |places: &[(u64, u8)]| dw::Location::List(places.iter().map(|&(at, n)| (at, at + 4, vec![n])).collect());
+        assert_eq!(
+            locals,
+            [(1, &list(&[(0, 1)])), (2, &list(&[(0, 2), (24, 2)])), (3, &list(&[(24, 3)])), (4, &list(&[(24, 4)]))]
+        );
+        assert_eq!(whole.code.columns, [(0, 7), (16, 7)]);
+    }
+}

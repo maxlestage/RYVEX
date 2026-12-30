@@ -18,6 +18,7 @@ use ryvex_ir::{BinOp, Block, Builder, CastOp, Function, Inst, Linkage, Term, Typ
 
 use crate::abi::{ArgPass, Signature, Slot, scratch_size, slots};
 use crate::context::ModuleCx;
+use crate::debug::FnDebug;
 use crate::place::PlaceRef;
 
 /// The state of the lowering of one function.
@@ -47,6 +48,8 @@ pub struct FnCx<'a, 'tcx> {
     pub landings: IndexVec<BasicBlock, Option<Block>>,
     /// The landing blocks that stop the program, one per reason.
     pub terminates: [Option<Block>; 2],
+    /// What a debugger is told of the function (see [`crate::debug`]).
+    pub debug: Option<FnDebug>,
 }
 
 /// Lowers the MIR of an instance into a RYVEX function named `name`.
@@ -104,6 +107,7 @@ pub fn lower_instance<'tcx>(
         exception: None,
         landings: IndexVec::from_elem_n(None, mir.basic_blocks.len()),
         terminates: [None; 2],
+        debug: None,
     };
     // Creates the entry block and its parameters.
     Builder::new(&mut fx.func);
@@ -112,12 +116,15 @@ pub fn lower_instance<'tcx>(
         fx.func.blocks[0].term = Term::Trap;
         return fx.func;
     }
+    fx.start_debug();
     fx.prologue();
+    fx.declare_variables();
     let start = fx.block(mir::START_BLOCK);
     fx.jump(start);
     while let Some(bb) = fx.queue.pop() {
         fx.lower_block(bb);
     }
+    fx.settle_debug();
     fx.func
 }
 
@@ -356,6 +363,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
 
     pub fn term(&mut self, t: Term) {
         self.func.blocks[self.cur.index()].term = t;
+        self.place_end();
     }
 
     pub fn jump(&mut self, to: Block) {
@@ -533,8 +541,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             return;
         }
         for stmt in &data.statements {
+            self.set_place(stmt.source_info);
             self.lower_statement(stmt);
         }
+        self.set_place(data.terminator.source_info);
         self.lower_terminator(bb, &data.terminator);
     }
 

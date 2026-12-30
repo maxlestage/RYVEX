@@ -292,9 +292,10 @@ of the crate into codegen units decides whether some instances of generic
 functions are internal or exported, and an edit that moves them changes
 their linkage, part of the key of their code; a line added moves the
 `Location` of every panic below it in the file, and the functions that
-panic there read other constants; the lowering of the MIR is done again for
+panic there read other constants (with `-g`, the optimizer works again on
+those below, whose lines are others, and their machine code is reused); the lowering of the MIR is done again for
 every item of a crate that changed (it is the module the fingerprints are
-taken of); `-g` writes no debug information either way.
+taken of).
 
 ## The processor of x86-64
 
@@ -357,8 +358,20 @@ SQLite, zstd, Lua, zlib, bzip2 and LZ4 gave the same objects too; the RYVEX
 compiled by RYVEX takes about 1.2 times as long as the one compiled by LLVM to
 compile SQLite at -O2.
 
-`tests/cache.sh` (`RYVEX_BACKEND`, `RYVEX_OPT_LEVEL`, `RYVEX_TARGET`) checks
-the store: it builds `tests/cache/edits.rs` with a `RYVEX_HOME` of its own
+`tests/debug.sh` checks what `-C debuginfo` writes (`src/debug`): the DWARF
+that rustc describes to LLVM, made by RYVEX alone. The backtrace of a panic is
+the one of the program that LLVM compiles (functions, those inlined, files,
+lines, columns) at each level of `-C debuginfo`, at O0 and O2, on the five
+targets; the machine code is the one without it (but at O0 with the variables,
+for which rustc asks for other code, of LLVM too); `llvm-dwarfdump --verify`
+has nothing to say; gdb, on the host, stops at the lines and shows the
+variables, the enums and their payloads, slices and trait objects. The store
+and the workers work with it: what is told of a function is kept and sent
+with its code. RYVEX itself, 300,000 lines, was built so at `-C debuginfo=2`
+in the release profile, and debugged in gdb.
+
+`tests/cache.sh` (`RYVEX_BACKEND`, `RYVEX_OPT_LEVEL`, `RYVEX_TARGET`,
+`RYVEX_DEBUGINFO`) checks the store: it builds `tests/cache/edits.rs` with a `RYVEX_HOME` of its own
 under `RYVEX_CACHE=ttl=10m`; the second build must reuse every function and
 write the same executable as the first and as a build without the store;
 after an edit of one function, only it and the functions it can be inlined
@@ -484,12 +497,12 @@ LoongArch 64 and little-endian PowerPC 64 on Linux.
 
 A warning is emitted and the construct traps if it is reached: inline and
 global assembly on LoongArch and PowerPC, `asm!` that may unwind, with values
-of 64 bytes or in `ah`, `bh`, `ch` and `dh`, unsized arguments, `f16`/`f128`, SIMD vectors across
-`extern "C"` calls, definitions of variadic functions. On PowerPC, after a
-structure of several `f32` with floats in the float registers, an argument
-whose floats are partly in the last float registers and partly not.
+of 64 bytes or in `ah`, `bh`, `ch` and `dh`, unsized arguments, `f16`/`f128`,
+SIMD vectors across `extern "C"` calls, definitions of variadic functions. On
+PowerPC, after a structure of several `f32` with floats in the float
+registers, an argument whose floats are partly in the last float registers and
+partly not.
 
-Without a warning: `-g` writes no debug information, and the targets other
-than the host's and the four static musl ones are not tested.
-A PowerPC program must be linked with `--no-power10-stubs` to run on
+The targets other than the host's and the four static musl ones are not
+tested. A PowerPC program must be linked with `--no-power10-stubs` to run on
 processors before POWER10.

@@ -30,6 +30,9 @@ pub struct ModuleUnit {
     pub settings: Settings,
     /// Whether the optimizer may make vectors of the loops.
     pub vectors: bool,
+    /// Whether the build tells a debugger of the code: the worker makes the
+    /// map of each function with it ([`ryvex_codegen::srcmap`]).
+    pub mapped: bool,
     /// The module, in the binary form.
     pub module: Vec<u8>,
 }
@@ -40,12 +43,13 @@ fn damaged() -> String {
 
 impl ModuleUnit {
     /// The unit of a module, with the settings of this thread.
-    pub fn new(module: &Module, target: Target, level: u8, vectors: bool) -> ModuleUnit {
+    pub fn new(module: &Module, target: Target, level: u8, vectors: bool, mapped: bool) -> ModuleUnit {
         let name = target.name();
         ModuleUnit {
             origin: Origin { fingerprint: frame::fingerprint_of_sources(&name, level), target: name, level },
             settings: Settings::current(),
             vectors,
+            mapped,
             module: binary::module(module),
         }
     }
@@ -55,6 +59,7 @@ impl ModuleUnit {
         self.origin.write(&mut w);
         w.raw(self.settings.bytes());
         w.bool(self.vectors);
+        w.bool(self.mapped);
         w.raw(&self.module);
         w.bytes
     }
@@ -66,6 +71,7 @@ impl ModuleUnit {
             origin: Origin::read(r)?,
             settings: Settings::of_bytes(r.raw().map_err(bad)?.to_vec()),
             vectors: r.bool().map_err(bad)?,
+            mapped: r.bool().map_err(bad)?,
             module: r.raw().map_err(bad)?.to_vec(),
         };
         if r.at_end() { Ok(unit) } else { Err(damaged()) }
@@ -73,7 +79,7 @@ impl ModuleUnit {
 
     /// The key of what is made of it.
     pub fn key(&self) -> String {
-        let made_for = [self.origin.level, self.vectors as u8];
+        let made_for = [self.origin.level, self.vectors as u8, self.mapped as u8];
         reuse::key(&[
             &b"module of the IR"[..],
             self.origin.target.as_bytes(),
@@ -138,9 +144,10 @@ pub fn compile(
     target: Target,
     level: u8,
     vectors: bool,
+    mapped: bool,
     name: &str,
 ) -> Option<(Module, Code)> {
-    let unit = ModuleUnit::new(module, target, level, vectors);
+    let unit = ModuleUnit::new(module, target, level, vectors, mapped);
     let made = workers.through(&unit.origin, &unit.key(), Kind::UnitModule, || unit.to_bytes(), name)?;
     let r = &mut Reader::new(&made.object);
     let optimized = binary::read_module(r.raw().ok()?).ok()?;

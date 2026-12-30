@@ -23,7 +23,7 @@ use rustc_structures::CrateType;
 use rustc_target::spec::{Env, RelocModel};
 use ryvex_cache::incremental::Incremental;
 use ryvex_codegen::pic::{Model, Position};
-use ryvex_codegen::{Arch, Backend, Object};
+use ryvex_codegen::{Arch, Backend, Object, Os, Target};
 use ryvex_ir::{Linkage, Module, Term};
 use ryvex_remote::settings::Positioned;
 
@@ -55,6 +55,10 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
     let _position = Positioned::new(position(tcx));
     let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
     let mut cx = ModuleCx::new(tcx);
+    let level = opt_level(tcx);
+    if crate::debug::wanted(tcx) {
+        cx.debug = Some(crate::debug::Debug::new(tcx, level == ryvex_opt::Level::O0));
+    }
 
     // Each item once, seen as the unit that shows it most.
     let mut items: Vec<(MonoItem<'_>, MonoItemData)> = vec![];
@@ -104,7 +108,8 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
     let called = std::mem::take(&mut cx.fixed).into_iter().filter(|(_, fixed)| *fixed).map(|(s, _)| s);
     let defined = ryvex_codegen::weak::defined(&cx.module);
     cx.module.fixed = called.filter(|s| !defined.contains(s.as_str())).collect();
-    let level = opt_level(tcx);
+    cx.debug_scripts();
+    let debug = cx.finish_debug();
     // The work of earlier builds on the same functions, when the policy of
     // `RYVEX_CACHE` keeps it (see `cache`).
     let label = crate::cache::crate_label(tcx);
@@ -120,7 +125,8 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
     // A worker optimizes and compiles the module, if one is free or holds
     // it (see `cache`).
     let _layout = ryvex_codegen::layout::scoped(code_layout(tcx));
-    let remote = crate::cache::by_a_worker(tcx, &cx.module, level, wanted && !options.no_vectorize_loops);
+    let vectors = wanted && !options.no_vectorize_loops;
+    let remote = crate::cache::by_a_worker(tcx, &cx.module, level, vectors, debug.is_some());
     let earlier = match remote {
         Some((module, code)) => {
             cx.module = module;
@@ -139,7 +145,7 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
         .map(|c| c.name().to_string())
         .unwrap_or_else(|| format!("{}.ryvex", tcx.crate_name(rustc_span::def_id::LOCAL_CRATE)));
     let raw = std::mem::take(&mut cx.raw_functions);
-    let object = write_module(tcx, &cx.module, raw, &cx.assembly, &name, &earlier);
+    let object = write_module(tcx, &cx.module, debug.as_ref(), raw, &cx.assembly, &name, &earlier);
     earlier.finish(tcx);
     let modules = vec![compiled(name, ModuleKind::Regular, object)];
 
@@ -147,7 +153,7 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
         let module = shims::allocator_module(tcx, kind);
         dump(&module);
         let name = format!("{}.allocator", tcx.crate_name(rustc_span::def_id::LOCAL_CRATE));
-        let object = write_module(tcx, &module, vec![], "", &name, &Earlier::Nothing);
+        let object = write_module(tcx, &module, None, vec![], "", &name, &Earlier::Nothing);
         compiled(name, ModuleKind::Allocator, object)
     });
     let modules = CompiledModules { modules, allocator_module };
@@ -353,6 +359,7 @@ fn dump(module: &Module) {
 fn write_module(
     tcx: TyCtxt<'_>,
     module: &Module,
+    debug: Option<&ryvex_llvm::debug::DebugInfo>,
     raw: Vec<ryvex_codegen::CompiledFunction>,
     assembly: &str,
     name: &str,
@@ -367,15 +374,24 @@ fn write_module(
         _ => &ryvex_ppc64::Ppc64,
     };
     // The layout is part of the keys of the code.
-    let compiled = ryvex_codegen::layout::with(code_layout(tcx), || earlier.run(|| backend.compile(module)));
-    let mut obj: Object = match compiled {
-        Ok(o) => o,
-        Err(e) => tcx.dcx().fatal(format!("RYVEX: {} code generation failed: {e}", arch.name())),
+    let compile = |module: &Module| {
+        let mut object: Object = backend.compile(module)?;
+        object.functions.extend(raw.iter().cloned());
+        Ok(object)
     };
-    obj.functions.extend(raw);
-    let bytes = match ryvex_codegen::elf::write_object(&obj) {
+    let written = ryvex_codegen::layout::with(code_layout(tcx), || {
+        earlier.run(|| match debug {
+            Some(info) => {
+                let target = Target::new(arch, Os::Linux);
+                let optimized = opt_level(tcx) != ryvex_opt::Level::O0;
+                ryvex_debug::metadata::object(module, info, target, optimized, crate::debug::PRODUCER, &compile)
+            }
+            None => compile(module).and_then(|o| ryvex_codegen::elf::write_object(&o)).map_err(|e| e.to_string()),
+        })
+    });
+    let bytes = match written {
         Ok(b) => b,
-        Err(e) => tcx.dcx().fatal(format!("RYVEX: writing the object failed: {e}")),
+        Err(e) => tcx.dcx().fatal(format!("RYVEX: {} code generation failed: {e}", arch.name())),
     };
     let bytes = match crate::asm::joined(ryvex_asm::Machine::of(arch), assembly, bytes) {
         Ok(b) => b,

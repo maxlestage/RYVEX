@@ -130,6 +130,7 @@ impl<'tcx> ModuleCx<'tcx> {
         if !self.defined.insert(name.clone()) {
             return;
         }
+        self.debug_static(def_id, &name);
         if tcx.is_thread_local_static(def_id) {
             self.define_thread_local(def_id, name, linkage);
             return;

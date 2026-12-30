@@ -20,6 +20,7 @@
 //! - [`abi`]: how values cross calls (`PassMode` to RYVEX parameters);
 //! - [`function`]: the lowering of one MIR body, with [`place`], [`operand`],
 //!   [`rvalue`], [`terminator`] and [`intrinsics`];
+//! - [`debug`]: what a debugger is told of the crate (`-C debuginfo`);
 //! - [`unwind`]: panics that unwind (landing blocks, `catch_unwind`);
 //! - [`constants`]: constant values and allocations;
 //! - [`shims`]: the allocator shim and the C `main` entry wrapper;
@@ -28,8 +29,7 @@
 //!   the target otherwise);
 //! - [`wide`]: 128-bit integers, kept in memory as two halves;
 //! - [`simd`]: SIMD intrinsics, one lane at a time;
-//! - [`tls`]: thread-local statics (an emulation over `pthread` keys on
-//!   x86-64, the local-exec model otherwise).
+//! - [`tls`]: thread-local statics (variables of ELF).
 //!
 //! Set `RYVEX_DUMP_IR=1` (or `RYVEX_DUMP_IR=<part of a symbol name>`) to print
 //! the generated IR on standard error, and `RYVEX_DUMP_BAD=1` to print the
@@ -39,13 +39,12 @@
 //! PowerPC) with `-C panic=unwind`, the default of rustc.
 //!
 //! Not supported (a warning is emitted and the construct traps if reached):
-//! inline and global assembly, unsized arguments, `f16`/`f128`, SIMD vectors
-//! across `extern "C"` calls, definitions of variadic functions. On
+//! inline and global assembly on LoongArch and PowerPC, unsized arguments,
+//! `f16`/`f128`, SIMD vectors across `extern "C"` calls, definitions of
+//! variadic functions. On
 //! PowerPC, after a structure of several `f32` with floats in the float
 //! registers, an argument whose floats are partly in the last float
 //! registers and partly not.
-//! Outside x86-64, thread-locals use the local-exec model, which is right for
-//! executables only.
 
 #![feature(rustc_private)]
 #![allow(clippy::too_many_arguments)]
@@ -73,6 +72,7 @@ mod atomics;
 mod cache;
 mod constants;
 mod context;
+mod debug;
 mod driver;
 mod function;
 mod intrinsics;
