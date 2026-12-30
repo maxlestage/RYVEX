@@ -1003,11 +1003,27 @@ pub fn write_function(w: &mut Writer, f: &Function) {
         w.values(&b.insts);
         write_term(w, &b.term);
     }
-    w.uint(f.inlined.len() as u64);
+    // Twice the number of the calls inlined, plus 1 with lines of the source.
+    let lines = f.has_lines();
+    w.uint(f.inlined.len() as u64 * 2 + u64::from(lines));
     for c in &f.inlined {
         w.str(&c.callee);
         for x in [c.parent, c.line, c.column] {
             w.uint(x as u64);
+        }
+    }
+    if lines {
+        let sites = f.insts.iter().map(|d| d.site).chain(f.blocks.iter().map(|b| b.site));
+        let mut last = Site::NONE;
+        for s in sites {
+            // Most are the one before.
+            if (s.line, s.scope) == (last.line, last.scope) {
+                w.uint(0);
+                continue;
+            }
+            w.uint(1 + u64::from(s.line));
+            w.uint(u64::from(s.scope));
+            last = s;
         }
     }
 }
@@ -1090,7 +1106,8 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
         f.blocks.push(BlockData { insts, term, site: Site::NONE });
     }
     let n = r.count()?;
-    for _ in 0..n {
+    let lines = n % 2 == 1;
+    for _ in 0..n / 2 {
         let callee = r.str()?;
         let (parent, line, column) = (read_u32(r)?, read_u32(r)?, read_u32(r)?);
         f.inlined.push(InlinedCall { callee, parent, line, column });
@@ -1099,6 +1116,16 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
     let size = f.insts.len();
     if f.blocks.iter().flat_map(|b| &b.insts).any(|v| v.index() >= size) {
         return Err(bad());
+    }
+    if lines {
+        let mut last = Site::NONE;
+        let insts = f.insts.iter_mut().map(|d| &mut d.site);
+        for site in insts.chain(f.blocks.iter_mut().map(|b| &mut b.site)) {
+            if let Some(line) = r.uint()?.checked_sub(1) {
+                last = Site { line: u32::try_from(line).map_err(|_| bad())?, scope: read_u32(r)? };
+            }
+            *site = last;
+        }
     }
     Ok(f)
 }
@@ -1285,6 +1312,24 @@ mod tests {
                 assert_eq!(&read(&bytes).unwrap(), f, "@{}", f.name);
             }
         }
+    }
+
+    /// The lines that a debugger is told of are part of the function.
+    #[test]
+    fn lines_come_back() {
+        let text = "fn @f(i32) -> i32 {\nb0:\n  v0:i32 = param 0\n  v1:i32 = add v0, v0\n  v2:i32 = mul v1, v0\n  jump b1\nb1:\n  ret v2\n}\n";
+        let mut f = parse::module(text).unwrap().functions.remove(0);
+        f.insts[1].site = Site { line: 7, scope: 0 };
+        f.insts[2].site = Site { line: 7, scope: 0 };
+        f.blocks[0].site = Site { line: 900, scope: 2 };
+        let back = read(&function(&f)).unwrap();
+        let sites = |f: &Function| -> Vec<(u32, u32)> {
+            let all = f.insts.iter().map(|d| d.site).chain(f.blocks.iter().map(|b| b.site));
+            all.map(|s| (s.line, s.scope)).collect()
+        };
+        assert_eq!(back, f);
+        assert_eq!(sites(&back), sites(&f));
+        assert_eq!(sites(&back), [(0, 0), (7, 0), (7, 0), (900, 2), (0, 0)]);
     }
 
     #[test]

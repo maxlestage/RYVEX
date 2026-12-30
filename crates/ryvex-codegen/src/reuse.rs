@@ -30,8 +30,8 @@
 //! the object, from the relocations, so the code kept is the code made.
 //!
 //! While the map of the code is collected for a debugger
-//! ([`crate::srcmap::collect`]), nothing is looked up or kept: the map is
-//! made while the code is, and code kept would have none.
+//! ([`crate::srcmap::collect`]), the map of each function is kept with its
+//! code, under a key of its own: code kept without its map is not used.
 //!
 //! The backends of macOS and Windows (x86-64 and ARM64) keep the code of
 //! each function too, after the module is made ready for the system (its
@@ -50,11 +50,13 @@
 //! together. Its key is that of the other backends: the function, and the
 //! signatures of the functions it names, which the code of a call reads.
 
+use crate::srcmap::{self, FrameRules, FunctionMap, Loc, Origin, Slot, ValueRange, Word};
 use crate::unwind::{CallSite, Cfi, Pad, Unwind};
-use crate::{CompiledFunction, Error, RelocKind, Result};
+use crate::{Arch, CompiledFunction, Error, RelocKind, Result};
 use ryvex_ir::binary::{self, Reader, Writer};
 use ryvex_ir::reuse::{self, Cache, Stage};
-use ryvex_ir::{Alias, Callee, Clause, Data, Function, Inst, Module};
+use ryvex_ir::{Alias, Block, Callee, Clause, Data, Function, Inst, Module, Value};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -88,6 +90,10 @@ pub struct Reuse<'m> {
     /// The keys computed for [`Cache::prefetch`], by the address of their
     /// function in the module.
     keys: HashMap<*const Function, String>,
+    /// Whether the maps of the functions are kept with their code.
+    mapped: bool,
+    /// How many maps there were before the function being compiled.
+    maps: Cell<usize>,
 }
 
 /// The symbols a function names, in the order it names them: all that the
@@ -128,8 +134,8 @@ impl<'m> Reuse<'m> {
     /// the module: `context` is that, in bytes (the same for every build
     /// that would make the same code), which every key includes.
     pub fn with_context(module: &'m Module, backend: &'static str, context: Vec<u8>) -> Reuse<'m> {
-        // The map a debugger needs is made with the code: not kept.
-        let cache = reuse::active().filter(|_| !crate::srcmap::active());
+        let cache = reuse::active();
+        let mapped = srcmap::active();
         let (mut functions, mut data, mut aliases) = (HashMap::new(), HashMap::new(), HashMap::new());
         if cache.is_some() {
             for f in &module.functions {
@@ -143,8 +149,10 @@ impl<'m> Reuse<'m> {
             }
         }
         let fixed = if cache.is_some() { module.fixed.iter().map(String::as_str).collect() } else { HashSet::new() };
-        let mut reuse = Reuse { cache, backend, functions, data, aliases, fixed, context, keys: HashMap::new() };
-        if let Some(cache) = reuse.cache.clone().filter(|c| c.wants_prefetch()) {
+        let (keys, maps) = (HashMap::new(), Cell::new(0));
+        let mut reuse = Reuse { cache, backend, functions, data, aliases, fixed, context, keys, mapped, maps };
+        // (The machines asked make no maps.)
+        if let Some(cache) = reuse.cache.clone().filter(|c| c.wants_prefetch() && !mapped) {
             // A function and its funclets are compiled together, here.
             let wanted = module.functions.iter().enumerate();
             let wanted: Vec<(usize, String)> = wanted
@@ -249,7 +257,9 @@ impl<'m> Reuse<'m> {
         // The calls and the returns by thunks: nothing without them.
         let barriers = crate::speculation::key();
         let barriers: &[&[u8]] = if barriers.is_empty() { &[] } else { &[b"speculation", &barriers] };
-        let parts = [parts, position, cpu, realign, thumb, arm, frame, zone, probes, zeros].concat();
+        // The map of the code kept with it.
+        let mapped: &[&[u8]] = if self.mapped { &[b"mapped"] } else { &[] };
+        let parts = [parts, mapped, position, cpu, realign, thumb, arm, frame, zone, probes, zeros].concat();
         let parts = [&parts[..], protection, tables, stack, barriers].concat();
         if self.context.is_empty() {
             reuse::key(&parts)
@@ -266,15 +276,42 @@ impl<'m> Reuse<'m> {
             Some(key) => key.clone(),
             None => self.key(f),
         };
-        let found = cache.get(Stage::Code, &f.name, &key).and_then(|bytes| decode_extra(&bytes).ok());
+        self.maps.set(srcmap::count());
+        let found = cache.get(Stage::Code, &f.name, &key).and_then(|bytes| self.decoded(&bytes).ok());
         Some((key, found))
     }
 
-    /// Keeps the bytes of [`encode_parts`] for `f`.
-    fn keep(&self, key: &str, f: &Function, bytes: &[u8]) {
-        if let Some(cache) = &self.cache {
-            cache.put(Stage::Code, &f.name, key, bytes);
+    /// The code kept, its maps given to what collects them.
+    fn decoded(&self, bytes: &[u8]) -> Result<(CompiledFunction, Extra)> {
+        if !self.mapped {
+            return decode_extra(bytes);
         }
+        let r = &mut Reader::new(bytes);
+        let found = decode_extra(r.raw()?)?;
+        let n = r.count()?;
+        let maps: Vec<FunctionMap> = (0..n).map(|_| read_map(r)).collect::<Result<_>>()?;
+        if !r.at_end() {
+            return Err(bad());
+        }
+        srcmap::add(maps);
+        Ok(found)
+    }
+
+    /// Keeps the bytes of [`encode_parts`] for `f`, with the maps that were
+    /// made with it.
+    fn keep(&self, key: &str, f: &Function, bytes: &[u8]) {
+        let Some(cache) = &self.cache else { return };
+        if !self.mapped {
+            cache.put(Stage::Code, &f.name, key, bytes);
+            return;
+        }
+        let mut w = Writer::new();
+        w.raw(bytes);
+        srcmap::since(self.maps.get(), |maps| {
+            w.uint(maps.len() as u64);
+            maps.iter().for_each(|m| write_map(&mut w, m));
+        });
+        cache.put(Stage::Code, &f.name, key, &w.bytes);
     }
 
     /// The code of `f` and what the unwinder needs of it: kept by an earlier
@@ -380,6 +417,143 @@ fn write_cfi(w: &mut Writer, c: &Cfi) {
             w.uint(off as u64);
         }
     }
+}
+
+fn write_loc(w: &mut Writer, loc: Loc) {
+    let word = |w: &mut Writer, x: Word| match x {
+        Word::Reg(r) => {
+            w.u8(0);
+            w.uint(r.into());
+        }
+        Word::Mem(r, at) => {
+            w.u8(1);
+            w.uint(r.into());
+            w.int(at.into());
+        }
+    };
+    match loc {
+        Loc::Reg(r) => word(w, Word::Reg(r)),
+        Loc::Mem(r, at) => word(w, Word::Mem(r, at)),
+        Loc::Pair(a, b) => {
+            w.u8(2);
+            word(w, a);
+            word(w, b);
+        }
+    }
+}
+
+fn read_loc(r: &mut Reader) -> Result<Loc> {
+    let word = |r: &mut Reader, kind: u8| {
+        let reg = u16::try_from(r.uint()?).map_err(|_| bad())?;
+        match kind {
+            0 => Ok(Word::Reg(reg)),
+            1 => Ok(Word::Mem(reg, i32_of(r)?)),
+            _ => Err(bad()),
+        }
+    };
+    let kind = r.u8()?;
+    if kind == 2 {
+        let first = r.u8()?;
+        let first = word(r, first)?;
+        let second = r.u8()?;
+        return Ok(Loc::Pair(first, word(r, second)?));
+    }
+    Ok(match word(r, kind)? {
+        Word::Reg(reg) => Loc::Reg(reg),
+        Word::Mem(reg, at) => Loc::Mem(reg, at),
+    })
+}
+
+/// The map of a function, for its code kept. Its places and its ranges are
+/// in the order of the code or close to it: each offset is written from the
+/// one before.
+fn write_map(w: &mut Writer, m: &FunctionMap) {
+    w.str(&m.name);
+    w.uint(m.size.into());
+    w.uint(m.places.len() as u64);
+    let mut last = 0;
+    for &(at, origin) in &m.places {
+        w.int(i64::from(at) - last);
+        last = at.into();
+        let (kind, index) = match origin {
+            Origin::Block(b) => (0, b.0),
+            Origin::Inst(v) => (1, v.0),
+            Origin::Term(b) => (2, b.0),
+        };
+        w.uint(u64::from(index) * 3 + kind);
+    }
+    w.uint(m.values.len() as u64);
+    let mut last = 0;
+    for v in &m.values {
+        w.uint(v.value.0.into());
+        w.int(i64::from(v.from) - last);
+        w.int(i64::from(v.to) - i64::from(v.from));
+        last = v.from.into();
+        write_loc(w, v.loc);
+    }
+    w.bool(m.frame.is_some());
+    if let Some(frame) = &m.frame {
+        w.str(frame.arch.name());
+        w.uint(frame.rules.len() as u64);
+        for (at, rule) in &frame.rules {
+            w.uint((*at).into());
+            write_cfi(w, rule);
+        }
+    }
+    w.uint(m.slots.len() as u64);
+    for s in &m.slots {
+        w.uint(s.value.0.into());
+        w.uint(s.reg.into());
+        w.int(s.offset.into());
+        w.uint(s.round.into());
+    }
+}
+
+fn read_map(r: &mut Reader) -> Result<FunctionMap> {
+    let (name, size) = (r.str()?, u32_of(r)?);
+    let after = |r: &mut Reader, last: u32| -> Result<u32> {
+        let at = i64::from(last).checked_add(r.int()?).ok_or_else(bad)?;
+        u32::try_from(at).map_err(|_| bad())
+    };
+    let mut places = vec![];
+    let mut last = 0;
+    for _ in 0..r.count()? {
+        last = after(r, last)?;
+        let x = r.uint()?;
+        let index = u32::try_from(x / 3).map_err(|_| bad())?;
+        let origin = match x % 3 {
+            0 => Origin::Block(Block(index)),
+            1 => Origin::Inst(Value(index)),
+            _ => Origin::Term(Block(index)),
+        };
+        places.push((last, origin));
+    }
+    let mut values = vec![];
+    let mut last = 0;
+    for _ in 0..r.count()? {
+        let value = Value(u32_of(r)?);
+        last = after(r, last)?;
+        values.push(ValueRange { value, from: last, to: after(r, last)?, loc: read_loc(r)? });
+    }
+    let frame = if r.bool()? {
+        let arch = Arch::from_name(&r.str()?).ok_or_else(bad)?;
+        let n = r.count()?;
+        let rules = (0..n).map(|_| Ok((u32_of(r)?, read_cfi(r)?))).collect::<Result<_>>()?;
+        Some(FrameRules { arch, rules })
+    } else {
+        None
+    };
+    let mut slots = vec![];
+    for _ in 0..r.count()? {
+        let value = Value(u32_of(r)?);
+        let reg = u16::try_from(r.uint()?).map_err(|_| bad())?;
+        slots.push(Slot { value, reg, offset: i32_of(r)?, round: u32_of(r)? });
+    }
+    Ok(FunctionMap { name, size, places, values, frame, slots })
+}
+
+fn i32_of(r: &mut Reader) -> Result<i32> {
+    i32::try_from(r.int()?).map_err(|_| bad())
 }
 
 fn bad() -> Error {
@@ -548,6 +722,63 @@ mod tests {
     use super::*;
     use crate::CodeReloc;
     use ryvex_ir::Linkage;
+
+    /// While the maps are collected, the map of a function comes back with
+    /// its code; its code kept without a map is not used.
+    #[test]
+    fn maps_come_back_with_the_code() {
+        #[derive(Default)]
+        struct Memory(std::cell::RefCell<HashMap<String, Vec<u8>>>);
+        impl Cache for Memory {
+            fn get(&self, _: Stage, _: &str, key: &str) -> Option<Vec<u8>> {
+                self.0.borrow().get(key).cloned()
+            }
+            fn put(&self, _: Stage, _: &str, key: &str, value: &[u8]) {
+                self.0.borrow_mut().insert(key.into(), value.to_vec());
+            }
+        }
+        let map = FunctionMap {
+            name: "f".into(),
+            size: 300,
+            places: vec![(0, Origin::Block(Block(0))), (4, Origin::Inst(Value(9))), (290, Origin::Term(Block(1)))],
+            values: vec![
+                ValueRange { value: Value(9), from: 200, to: 300, loc: Loc::Reg(3) },
+                ValueRange { value: Value(2), from: 0, to: 4, loc: Loc::Mem(7, -8) },
+                ValueRange { value: Value(3), from: 1, to: 9, loc: Loc::Pair(Word::Mem(6, 12), Word::Reg(40)) },
+            ],
+            frame: Some(FrameRules { arch: Arch::X86_64, rules: vec![(1, Cfi::DefCfaOffset(16))] }),
+            slots: vec![Slot { value: Value(1), reg: 7, offset: -64, round: 32 }],
+        };
+        let module = Module { functions: vec![Function::new("f", vec![], None)], ..Default::default() };
+        let f = &module.functions[0];
+        let code = CompiledFunction {
+            name: "f".into(),
+            linkage: Linkage::Local,
+            code: vec![0xc3],
+            relocs: vec![],
+            align: 16,
+            thumb: false,
+        };
+        let cache = Rc::new(Memory::default());
+        let compiled = std::cell::Cell::new(0);
+        let build = |mapped: bool| {
+            let made = || {
+                let reuse = Reuse::new(&module, "test");
+                reuse.plain(f, || {
+                    compiled.set(compiled.get() + 1);
+                    srcmap::add(vec![map.clone()]);
+                    Ok(code.clone())
+                })
+            };
+            reuse::with(cache.clone(), || if mapped { srcmap::collect(made) } else { (made(), vec![]) })
+        };
+        for (mapped, times) in [(false, 1), (true, 2), (true, 2), (false, 2)] {
+            let (made, maps) = build(mapped);
+            assert_eq!(made.unwrap(), code);
+            assert_eq!(maps, if mapped { vec![map.clone()] } else { vec![] });
+            assert_eq!(compiled.get(), times, "{mapped}");
+        }
+    }
 
     #[test]
     fn code_comes_back_exactly() {

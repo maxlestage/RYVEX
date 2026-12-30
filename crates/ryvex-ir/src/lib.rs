@@ -2687,6 +2687,18 @@ impl Function {
         !self.inlined.is_empty() || self.blocks.iter().flat_map(|b| &b.insts).any(|&v| self.inst(v).is_debug())
     }
 
+    /// Whether an instruction or a terminator has a line of the source
+    /// ([`Site`]).
+    pub fn has_lines(&self) -> bool {
+        self.insts.iter().any(|d| d.site.line > 0) || self.blocks.iter().any(|b| b.site.line > 0)
+    }
+
+    /// The function without the lines of its source.
+    pub fn forget_lines(&mut self) {
+        self.insts.iter_mut().for_each(|d| d.site = Site::NONE);
+        self.blocks.iter_mut().for_each(|b| b.site = Site::NONE);
+    }
+
     /// The function without its marks for a debugger ([`Inst::Debug`]),
     /// placed or not, and without the inlined calls they name, the values after each numbered one less for each mark
     /// before it, and the value each of its values was (by index): what a

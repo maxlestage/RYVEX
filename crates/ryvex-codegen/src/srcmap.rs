@@ -169,6 +169,25 @@ pub fn collect<R>(body: impl FnOnce() -> R) -> (R, Vec<FunctionMap>) {
     (result, maps)
 }
 
+/// How many maps are collected on this thread.
+pub(crate) fn count() -> usize {
+    COLLECTED.with(|c| c.borrow().as_ref().map_or(0, Vec::len))
+}
+
+/// Gives `body` the maps collected after the first `n`.
+pub(crate) fn since(n: usize, body: impl FnOnce(&[FunctionMap])) {
+    COLLECTED.with(|c| body(c.borrow().as_ref().and_then(|maps| maps.get(n..)).unwrap_or_default()));
+}
+
+/// Adds the maps of code that was compiled before, if they are collected.
+pub(crate) fn add(new: Vec<FunctionMap>) {
+    COLLECTED.with(|c| {
+        if let Some(maps) = c.borrow_mut().as_mut() {
+            maps.extend(new);
+        }
+    });
+}
+
 /// Turns the marks of the blocks into offsets while a function is
 /// assembled. Make one per attempt of assembly (a backend that assembles a
 /// function again with longer jumps makes a new one each time).
