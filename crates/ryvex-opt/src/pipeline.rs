@@ -18,7 +18,7 @@
 //! ```text
 //! rounds 4
 //! module-rounds 6
-//! passes constload simplify_cfg copies memops sroa mem2reg sccp simplify_cfg
+//! passes merge constload simplify_cfg copies memops sroa mem2reg sccp simplify_cfg
 //! passes switches equals unroll fold gvn licm promote bounds fold narrow dce
 //! passes thread_jumps speculate simplify_cfg rotate inline globaldce
 //! finally unreachable slots tails landings ranges vectorize wide lsr addresses counts sink
@@ -39,7 +39,7 @@
 //! ```text
 //! rounds 4
 //! module-rounds 6
-//! passes constload simplify_cfg copies memops sroa mem2reg sccp simplify_cfg
+//! passes merge constload simplify_cfg copies memops sroa mem2reg sccp simplify_cfg
 //! passes switches equals unroll fold gvn licm promote bounds fold narrow dce
 //! passes thread_jumps speculate simplify_cfg rotate inline globaldce
 //!
@@ -67,8 +67,9 @@ use std::fmt;
 /// The passes on the whole module, by name: [`crate::constload`] (in the byte
 /// order of the target), [`crate::inline`], `inline-always` (the calls of
 /// the functions marked `alwaysinline` only, then [`crate::globaldce`] if it
-/// inlined one: [`crate::inline::run_always`]) and [`crate::globaldce`].
-pub const MODULE_PASSES: &[&str] = &["constload", "inline", "inline-always", "globaldce"];
+/// inlined one: [`crate::inline::run_always`]), [`crate::merge`] and
+/// [`crate::globaldce`].
+pub const MODULE_PASSES: &[&str] = &["constload", "inline", "inline-always", "merge", "globaldce"];
 
 /// The most `rounds` or `module-rounds` a pipeline may ask for.
 pub const MAX_ROUNDS: usize = 16;
@@ -121,7 +122,7 @@ impl Pipeline {
                 Pipeline { passes, rounds: FUNCTION_ROUNDS, module_rounds: 1, finally: vec![] }
             }
             Level::O2 => {
-                let mut passes = vec!["constload"];
+                let mut passes = vec!["merge", "constload"];
                 passes.extend(names(O2_PASSES));
                 passes.extend(["inline", "globaldce"]);
                 Pipeline { passes, rounds: FUNCTION_ROUNDS, module_rounds: MODULE_ROUNDS, finally: names(O2_FINALLY) }
@@ -371,7 +372,7 @@ mod tests {
         }
         let o2 = Pipeline::level(Level::O2);
         assert_eq!((o2.rounds, o2.module_rounds), (4, 6));
-        assert_eq!(o2.passes.first(), Some(&"constload"));
+        assert_eq!(o2.passes.first(), Some(&"merge"));
         assert_eq!(&o2.passes[o2.passes.len() - 2..], ["inline", "globaldce"]);
         let last = "unreachable slots tails landings ranges vectorize wide lsr addresses counts sink";
         assert_eq!(o2.finally.join(" "), last);

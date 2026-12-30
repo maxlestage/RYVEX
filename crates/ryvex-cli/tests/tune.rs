@@ -270,7 +270,7 @@ fn a_plan_builds_the_same_whatever_the_threads() {
     let check = ryvex().args(["ir", "check"]).arg(&src).output().unwrap();
     assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
     let plan = dir.0.join("many.passes");
-    let o2 = "rounds 4\nmodule-rounds 6\npasses constload simplify_cfg copies memops sroa mem2reg sccp simplify_cfg unroll\n\
+    let o2 = "rounds 4\nmodule-rounds 6\npasses merge constload simplify_cfg copies memops sroa mem2reg sccp simplify_cfg unroll\n\
               passes fold gvn licm bounds fold narrow dce simplify_cfg rotate inline\npasses globaldce\n";
     std::fs::write(
         &plan,

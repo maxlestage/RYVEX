@@ -213,6 +213,9 @@ pub struct DataLayout {
     /// calls nothing has no frame: the optimizer puts what a function does
     /// after an early return in a function of its own. 0: it does not.
     pub given: u8,
+    /// Whether functions that are the same may be one
+    /// (`-fno-ipa-icf`: they stay as many as they are written).
+    pub merges: bool,
 }
 
 /// The vectors of 16 bytes a target computes in registers, for the
@@ -290,6 +293,7 @@ impl DataLayout {
             typed_calls: false,
             any_address: false,
             given: 0,
+            merges: true,
         }
     }
 
@@ -331,6 +335,12 @@ impl DataLayout {
     /// in registers ([`DataLayout::given`]).
     pub const fn with_given(self, given: u8) -> DataLayout {
         DataLayout { given, ..self }
+    }
+
+    /// The same layout, for code whose functions that are the same may be
+    /// one, or not.
+    pub const fn with_merges(self, merges: bool) -> DataLayout {
+        DataLayout { merges, ..self }
     }
 
     /// The bits of a `ptr`: 64 or 32.
@@ -2955,6 +2965,10 @@ pub struct Module {
     /// no landing block. Nothing is known of the others but what their code
     /// shows, for those the module defines.
     pub nounwind: Vec<String>,
+    /// The functions whose address says nothing but where their code is
+    /// (`unnamed_addr` of LLVM, every function of Rust): two that do the
+    /// same may have one address. In C and C++, two functions have two.
+    pub unnamed: Vec<String>,
     pub aliases: Vec<Alias>,
     pub ifuncs: Vec<Ifunc>,
     /// The symbols that are kept, or asked of the linker, though nothing

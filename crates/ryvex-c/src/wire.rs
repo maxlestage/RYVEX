@@ -438,6 +438,7 @@ impl Options {
             no_sibling_calls,
             vectorize,
             small,
+            merge_functions,
             fp_contract: _,
             sanitize: _,
             rounding_math: _,
@@ -479,7 +480,7 @@ impl Options {
             }
         }
         w.u8(maybe(*math_errno));
-        for b in [builtins, strict_aliasing, wrapv, no_inline, no_sibling_calls, vectorize, small] {
+        for b in [builtins, strict_aliasing, wrapv, no_inline, no_sibling_calls, vectorize, small, merge_functions] {
             w.bool(*b);
         }
         w.u8(*regparm);
@@ -501,11 +502,11 @@ impl Options {
             _ => return None,
         };
         let math_errno = read_maybe(r)?;
-        let mut b = [false; 7];
+        let mut b = [false; 8];
         for b in &mut b {
             *b = r.bool().ok()?;
         }
-        let [builtins, strict_aliasing, wrapv, no_inline, no_sibling_calls, vectorize, small] = b;
+        let [builtins, strict_aliasing, wrapv, no_inline, no_sibling_calls, vectorize, small, merge_functions] = b;
         let regparm = r.u8().ok()?;
         r.at_end().then_some(Options {
             arch: target.arch,
@@ -522,6 +523,7 @@ impl Options {
             no_sibling_calls,
             vectorize,
             small,
+            merge_functions,
             regparm,
             ..Options::default()
         })

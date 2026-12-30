@@ -2,7 +2,8 @@
 //!
 //! Each function pass lives in its own module and has a `run(&mut Function) ->
 //! bool` (whether it changed something), so that it can be used and tested
-//! alone; the module passes ([`constload`], [`inline`], [`globaldce`]) take a `&mut
+//! alone; the module passes ([`constload`], [`inline`], [`merge`],
+//! [`globaldce`]) take a `&mut
 //! Module`.
 //! [`optimize`] chains them by [`Level`]:
 //!
@@ -16,7 +17,8 @@
 //!   read, in 32 bits), [`dce`], [`landings`] (the blocks where exceptions
 //!   arrive) and [`slots`] (the variables never in use together share their
 //!   memory);
-//! - `O2` adds [`sccp`], [`switches`] (the tests of one number put together),
+//! - `O2` adds, over the module, [`merge`] (functions that are the same are one);
+//!   to the function passes [`sccp`], [`switches`] (the tests of one number put together),
 //!   [`equals`] (what a test found equal to a constant is that constant), [`unroll`], [`gvn`], [`licm`], [`bounds`] (the comparisons, bounds
 //!   checks among them, that the way into a block already decides), [`thread_jumps`] (the
 //!   branches that one of the ways into a block decides, gone through on that way), [`speculate`] (the small
@@ -120,6 +122,7 @@ pub mod licm;
 pub mod lsr;
 pub mod mem2reg;
 pub mod memops;
+pub mod merge;
 pub mod narrow;
 mod never;
 pub mod parallel;
@@ -821,7 +824,8 @@ fn optimize_module(m: &mut Module, level: Level, layout: DataLayout, jobs: usize
             // pass has changed since (most of them, in a large module).
             let mut settled: HashMap<String, Function> = HashMap::new();
             for round in 0..MODULE_ROUNDS {
-                let mut changed = run_module_pass(m, "constload", constload, check);
+                let mut changed = layout.merges && run_module_pass(m, "merge", merge::run, check);
+                changed |= run_module_pass(m, "constload", constload, check);
                 let name = |f: &Function| f.name.clone();
                 let context = module_context(m);
                 changed |= alias::with_context(context, || {
@@ -847,6 +851,9 @@ fn optimize_module(m: &mut Module, level: Level, layout: DataLayout, jobs: usize
                 }
             }
             finish_all(&mut m.functions, O2_FINALLY, layout, jobs);
+            if layout.merges {
+                run_module_pass(m, "merge", merge::run, check);
+            }
             siblings::run(m);
             util::with_pointer_bits(layout.pointer_bits(), || split::run(m, layout));
         }
@@ -976,6 +983,7 @@ fn run_plan(
                     let pass = |m: &mut Module| match *name {
                         "constload" => known(m, layout),
                         "inline" => inline::run_for(m, layout.small),
+                        "merge" => layout.merges && merge::run(m),
                         "inline-always" => {
                             inline::run_always(m) && {
                                 globaldce::run(m);

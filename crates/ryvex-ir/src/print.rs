@@ -18,6 +18,10 @@ impl fmt::Display for Module {
             writeln!(f, "extern nounwind {}", sym(w))?;
             first = false;
         }
+        for w in &self.unnamed {
+            writeln!(f, "extern unnamed {}", sym(w))?;
+            first = false;
+        }
         for u in &self.used {
             writeln!(f, "{} {}", if u.retain { "retain" } else { "used" }, sym(&u.symbol))?;
             first = false;

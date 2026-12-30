@@ -1246,6 +1246,8 @@ pub fn module(m: &Module) -> Vec<u8> {
     m.fixed.iter().for_each(|s| w.str(s));
     w.uint(m.nounwind.len() as u64);
     m.nounwind.iter().for_each(|s| w.str(s));
+    w.uint(m.unnamed.len() as u64);
+    m.unnamed.iter().for_each(|s| w.str(s));
     w.uint(m.aliases.len() as u64);
     m.aliases.iter().for_each(|a| write_alias(&mut w, a));
     w.uint(m.ifuncs.len() as u64);
@@ -1282,6 +1284,10 @@ pub fn read_module(bytes: &[u8]) -> Result<Module> {
     let n = r.count()?;
     for _ in 0..n {
         m.nounwind.push(r.str()?);
+    }
+    let n = r.count()?;
+    for _ in 0..n {
+        m.unnamed.push(r.str()?);
     }
     let n = r.count()?;
     for _ in 0..n {

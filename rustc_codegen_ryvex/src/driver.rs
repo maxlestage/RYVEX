@@ -109,6 +109,11 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
     let defined = ryvex_codegen::weak::defined(&cx.module);
     cx.module.fixed = called.filter(|s| !defined.contains(s.as_str())).collect();
     cx.module.nounwind = std::mem::take(&mut cx.nounwind).into_iter().collect();
+    // Rust promises nothing of the addresses of functions. (Those that
+    // others see get another name of one address, which ELF has.)
+    let elf = tcx.sess.target.binary_format == rustc_target::spec::BinaryFormat::Elf;
+    let ours = cx.module.functions.iter().filter(|f| (elf || f.linkage.is_local()) && !f.blocks.is_empty());
+    cx.module.unnamed = ours.map(|f| f.name.clone()).collect();
     cx.debug_scripts();
     let debug = cx.finish_debug();
     // The work of earlier builds on the same functions, when the policy of

@@ -1302,3 +1302,37 @@ fn functions_without_variable_arguments() {
         assert_eq!(compile(src, Arch::X86_64, level).fixed, ["f", "other_name", "pow", "w"]);
     }
 }
+
+/// Two local functions with the same code are one at `-O2`, but with
+/// `-fno-ipa-icf`, and but for those whose addresses the program reads; the
+/// lines of a debugger change nothing.
+#[test]
+fn functions_that_are_the_same_are_one() {
+    let src = "typedef __SIZE_TYPE__ size_t;
+static __attribute__((noinline)) int first(int *p, unsigned n) { int s = 0; while (n--) s += p[n] * 3; return s; }
+
+static __attribute__((noinline)) int second(int *q, unsigned n) { int s = 0; while (n--) s += q[n] * 3; return s; }
+static __attribute__((noinline)) int third(int *q, unsigned n) { int s = 0; while (n--) s += q[n] * 3; return s; }
+int use(int *p, int *q) { return first(p, 9) - second(q, 9); }
+int same(int *p, void *f) { return ((void *)third == f) + third(p, 2); }
+";
+    let names = |merges: bool, level: Level, debug: bool| {
+        let mut options = Options::new(Arch::X86_64, level);
+        options.system_include_dirs = Some(vec![]);
+        options.merge_functions = merges;
+        let m = if debug {
+            let read = ryvex_c::preprocess_unit_str("test.c", src, &options).unwrap();
+            let (mut unit, _) = ryvex_c::lower_debug(read).unwrap();
+            ryvex_c::optimize_unit(&mut unit, &options).unwrap();
+            unit.module
+        } else {
+            ryvex_c::compile_str("test.c", src, &options).unwrap()
+        };
+        m.functions.iter().filter(|f| f.linkage.is_local()).map(|f| f.name.clone()).collect::<Vec<_>>()
+    };
+    for debug in [false, true] {
+        assert_eq!(names(true, Level::O2, debug), ["third"], "{debug}");
+        assert_eq!(names(false, Level::O2, debug), ["first", "second", "third"], "{debug}");
+        assert_eq!(names(true, Level::O1, debug).len(), 3, "{debug}");
+    }
+}

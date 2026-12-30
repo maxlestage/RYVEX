@@ -252,6 +252,8 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    other: at -O2 and above, for x86-64 and AArch64, those over the
                    elements of arrays compute several at once with SSE2 or NEON
                    (-fvectorize: at -Os and -Oz too, which do not)
+  -fno-ipa-icf     two functions with the same code stay two: at -O2 and above,
+                   those whose address nothing takes are one
   -fgnu89-inline   inline as in GNU C89 (as -std=c89 and gnu89 have it): an inline
                    definition is an external one, an extern inline one is only
                    there to be inlined
@@ -1611,6 +1613,8 @@ pub fn parse(mut args: Vec<String>) -> Result<Line, String> {
             "-fno-wrapv" | "-fstrict-overflow" => o.wrapv = false,
             "-fvectorize" | "-ftree-vectorize" | "-ftree-loop-vectorize" => vectorize = Some(true),
             "-fno-vectorize" | "-fno-tree-vectorize" | "-fno-tree-loop-vectorize" => vectorize = Some(false),
+            "-fipa-icf" | "-fipa-icf-functions" => o.merge_functions = true,
+            "-fno-ipa-icf" | "-fno-ipa-icf-functions" => o.merge_functions = false,
             "-fstrict-aliasing" => o.strict_aliasing = true,
             "-fno-strict-aliasing" => o.strict_aliasing = false,
             "-fno-math-errno" => o.math_errno = Some(false),
@@ -2926,6 +2930,18 @@ mod tests {
         assert!(!vectorize(&["-Os"]) && !vectorize(&["-Oz"]) && vectorize(&["-ftree-vectorize", "-Oz"]));
         assert!(!vectorize(&["-O2", "-fno-tree-vectorize"]) && !vectorize(&["-fno-vectorize", "-O2"]));
         assert!(vectorize(&["-O2", "-fno-vectorize", "-fvectorize"]));
+    }
+
+    /// `-fno-ipa-icf`: functions that are the same stay two.
+    #[test]
+    fn functions_put_together_or_not() {
+        let merges = |more: &[&str]| {
+            let l = parse(args(&[&["--target=x86_64-linux-gnu", "-O2", "a.c"][..], more].concat())).unwrap();
+            assert_eq!(l.opts.merge_functions, l.opts.data_layout().merges);
+            l.opts.merge_functions
+        };
+        assert!(merges(&[]) && merges(&["-fno-ipa-icf", "-fipa-icf"]));
+        assert!(!merges(&["-fno-ipa-icf"]) && !merges(&["-fno-ipa-icf-functions"]));
     }
 
     /// What the option -O says the build optimizes for (the build

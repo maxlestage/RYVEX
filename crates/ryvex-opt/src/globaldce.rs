@@ -100,7 +100,7 @@ fn sweep(m: &mut Module, inner: &HashMap<String, String>) -> bool {
         }
     }
     let count = |m: &Module| {
-        let lists = m.weak_refs.len() + m.fixed.len() + m.nounwind.len();
+        let lists = m.weak_refs.len() + m.fixed.len() + m.nounwind.len() + m.unnamed.len();
         (m.functions.len(), m.data.len(), m.aliases.len(), lists)
     };
     let before = count(m);
@@ -110,6 +110,7 @@ fn sweep(m: &mut Module, inner: &HashMap<String, String>) -> bool {
     m.weak_refs.retain(|w| live.contains(w));
     m.fixed.retain(|w| live.contains(w));
     m.nounwind.retain(|w| live.contains(w));
+    m.unnamed.retain(|w| live.contains(w));
     m.used.retain(|u| live.contains(&u.symbol));
     before != count(m)
 }

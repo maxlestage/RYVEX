@@ -1335,9 +1335,10 @@ const OBJECT: &str = "c-object";
 
 /// What the optimizer made of the module of a unit: kept whole under the
 /// key of the unit, the level, the stack protector, what the square
-/// roots become, the rules of aliasing and whether loops are vectorized (the target is in the key), the module
-/// that the optimizer gets being the module the front-end makes of that
-/// unit for that target. A unit that did not change is not optimized
+/// roots become, the rules of aliasing, whether loops are vectorized and
+/// functions put together (the target is in the key), the module that the
+/// optimizer gets being the module the front-end makes of that unit for that
+/// target. A unit that did not change is not optimized
 /// again; one that did is optimized with the work kept of each function.
 const OPTIMIZED: &str = "c-optimized";
 
@@ -1358,6 +1359,7 @@ fn optimize(
             | (opts.vectorize as u8) << 4
             | (opts.small as u8) << 6
             | (opts.no_sibling_calls as u8) << 7,
+        opts.merge_functions as u8,
     ];
     let guard = format!("{:?}", opts.stack_guard);
     let level = [&level[..], guard.as_bytes()].concat();

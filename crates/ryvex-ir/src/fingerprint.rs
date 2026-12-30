@@ -140,6 +140,14 @@ fn digest(w: &Writer) -> String {
     to_hex(&h.finish())
 }
 
+/// The canonical form of a function: the same bytes for the same code,
+/// whatever its values are numbered.
+pub fn code(f: &Function) -> Vec<u8> {
+    let mut w = Writer::new();
+    write_canonical(&mut w, f);
+    w.bytes
+}
+
 /// The digest of a function alone, in its canonical form: the same for the
 /// same code whatever the text it was read from.
 pub fn canonical(f: &Function) -> String {

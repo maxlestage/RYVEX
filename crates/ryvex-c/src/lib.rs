@@ -542,6 +542,9 @@ pub struct Options {
     /// not with `-fno-vectorize`, nor at `-Os` and `-Oz`, since the loop as
     /// it was stays beside the new one.
     pub vectorize: bool,
+    /// Whether two functions that are the same become one, at `-O2`
+    /// ([`ryvex_opt::merge`]): not with `-fno-ipa-icf`.
+    pub merge_functions: bool,
     /// Whether the code is to be small rather than fast at `-O2` (`-Os` and
     /// `-Oz`): no loop is unrolled, no jump threaded, and a function called
     /// from several places stays one.
@@ -875,6 +878,7 @@ impl Default for Options {
             no_inline: false,
             no_sibling_calls: false,
             vectorize: true,
+            merge_functions: true,
             small: false,
             fp_contract: FpContract::On,
             sanitize: Default::default(),
@@ -918,7 +922,7 @@ impl Options {
 
     /// What the optimizer is told of the target.
     pub fn data_layout(&self) -> ryvex_ir::DataLayout {
-        let mut layout = self.arch.data_layout().with_small(self.small);
+        let mut layout = self.arch.data_layout().with_small(self.small).with_merges(self.merge_functions);
         if self.os == Os::Windows {
             layout = layout.with_given(layout.given.min(4));
         }

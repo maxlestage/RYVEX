@@ -329,17 +329,20 @@ impl Parser {
         while self.peek().is_some() {
             // A symbol that may be absent: `extern weak @f`; a function
             // without variable arguments: `extern fixed @f`; one no
-            // exception leaves: `extern nounwind @f`.
+            // exception leaves: `extern nounwind @f`; one whose address may
+            // be that of another: `extern unnamed @f`.
             if self.eat_word("extern") {
                 if self.eat_word("fixed") {
                     m.fixed.push(self.symbol()?);
                 } else if self.eat_word("nounwind") {
                     m.nounwind.push(self.symbol()?);
+                } else if self.eat_word("unnamed") {
+                    m.unnamed.push(self.symbol()?);
                 } else if self.eat_word("weak") {
                     m.weak_refs.push(self.symbol()?);
                 } else {
                     return self.err(format!(
-                        "expected `weak`, `fixed` or `nounwind` after `extern`, found {:?}",
+                        "expected `weak`, `fixed`, `nounwind` or `unnamed` after `extern`, found {:?}",
                         self.peek()
                     ));
                 }

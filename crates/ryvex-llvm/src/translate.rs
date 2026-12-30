@@ -1026,6 +1026,10 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     out.fixed = fixed.filter(|s| !defined.contains(s.as_str())).collect();
     let nounwind = m.functions.iter().filter(|f| !f.name.starts_with("llvm.") && f.has_attr(m, "nounwind"));
     out.nounwind = nounwind.map(|f| symbol(&f.name)).collect();
+    let unnamed = m.functions.iter().filter(|f| !f.blocks.is_empty() && f.has_attr(m, "unnamed_addr"));
+    let names: std::collections::HashSet<String> = unnamed.map(|f| symbol(&f.name)).collect();
+    let ours = out.functions.iter().filter(|f| !f.linkage.is_kept() && names.contains(&f.name));
+    out.unnamed = ours.map(|f| f.name.clone()).collect();
     Ok(Translated { module: out, variadic, naked, debug: cx.debug.map(|d| d.into_inner()), wasm: interface })
 }
 
