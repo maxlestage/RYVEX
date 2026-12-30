@@ -84,6 +84,8 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             Some(slot) => slot,
             None => {
                 let slot = self.alloca(8, 8);
+                // (Not of the terminator alone.)
+                self.temps.retain(|&t| t != slot);
                 self.exception = Some(slot);
                 slot
             }

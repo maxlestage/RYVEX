@@ -50,6 +50,10 @@ pub struct FnCx<'a, 'tcx> {
     pub terminates: [Option<Block>; 2],
     /// What a debugger is told of the function (see [`crate::debug`]).
     pub debug: Option<FnDebug>,
+    /// The slots made since the last statement.
+    pub temps: Vec<Value>,
+    /// The slots made for a terminator, by the blocks it goes to.
+    pub over: Vec<(BasicBlock, Vec<Value>)>,
 }
 
 /// Lowers the MIR of an instance into a RYVEX function named `name`.
@@ -108,6 +112,8 @@ pub fn lower_instance<'tcx>(
         landings: IndexVec::from_elem_n(None, mir.basic_blocks.len()),
         terminates: [None; 2],
         debug: None,
+        temps: vec![],
+        over: vec![],
     };
     // Creates the entry block and its parameters.
     Builder::new(&mut fx.func);
@@ -124,6 +130,7 @@ pub fn lower_instance<'tcx>(
     while let Some(bb) = fx.queue.pop() {
         fx.lower_block(bb);
     }
+    fx.end_temps();
     fx.settle_debug();
     fx.func
 }
@@ -274,7 +281,54 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             .add_inst(Inst::Slot { size: size.max(1) as u32, align: align.clamp(1, 16) as u32 }, Some(Type::Ptr));
         // In the entry block, before its terminator.
         self.func.blocks[0].insts.push(v);
+        self.temps.push(v);
         v
+    }
+
+    /// Says that what is in the slot `v` starts here, or ends (nothing
+    /// without the optimizer, which alone reads it).
+    fn mark_life(&mut self, v: Value, starts: bool) {
+        if crate::driver::opt_level(self.tcx) == ryvex_opt::Level::O0 {
+            return;
+        }
+        let var = if starts { ryvex_ir::DEBUG_LIVE_MARK } else { ryvex_ir::DEBUG_DEAD_MARK };
+        self.push(Inst::Debug(var, ryvex_ir::DebugValue::Addr(v)), None);
+    }
+
+    /// The slot of a local, if it has one of its own.
+    fn slot_of(&self, local: Local) -> Option<Value> {
+        let p = self.locals[local].ptr;
+        matches!(self.func.inst(p), Inst::Slot { .. }).then_some(p)
+    }
+
+    /// Lowers a statement or a terminator with `lower`; the slots made for it
+    /// alone are in use from there on, and given back.
+    fn with_temps(&mut self, lower: impl FnOnce(&mut Self)) -> Vec<Value> {
+        self.temps.clear();
+        let (at, n) = (self.cur, self.func.block(self.cur).insts.len());
+        lower(self);
+        let temps = std::mem::take(&mut self.temps);
+        if temps.is_empty() || crate::driver::opt_level(self.tcx) == ryvex_opt::Level::O0 {
+            return vec![];
+        }
+        let mark = |&v: &Value| Inst::Debug(ryvex_ir::DEBUG_LIVE_MARK, ryvex_ir::DebugValue::Addr(v));
+        let marks: Vec<Value> = temps.iter().map(|v| self.func.add_inst(mark(v), None)).collect();
+        self.func.block_mut(at).insts.splice(n..n, marks);
+        temps
+    }
+
+    /// Ends the slots made for each terminator where the next blocks start.
+    fn end_temps(&mut self) {
+        for (bb, temps) in std::mem::take(&mut self.over) {
+            let Some(b) = self.blocks[bb] else { continue };
+            let mark = |v: Value| Inst::Debug(ryvex_ir::DEBUG_DEAD_MARK, ryvex_ir::DebugValue::Addr(v));
+            let marks: Vec<Value> = temps.into_iter().map(|v| self.func.add_inst(mark(v), None)).collect();
+            let first =
+                |v: &Value| !matches!(self.func.inst(*v), Inst::Phi(_) | Inst::LandingPad { .. } | Inst::Result(..));
+            let insts = &self.func.block(b).insts;
+            let at = insts.iter().position(first).unwrap_or(insts.len());
+            self.func.block_mut(b).insts.splice(at..at, marks);
+        }
     }
 
     /// A frame slot for a value of this layout.
@@ -377,7 +431,16 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     /// Ends the current block with a trap and continues in a new block that
     /// nothing reaches.
     pub fn trap(&mut self) {
-        self.term(Term::Trap);
+        self.ends(Term::Trap);
+    }
+
+    /// The same, where the program never goes.
+    pub fn unreachable(&mut self) {
+        self.ends(Term::Unreachable);
+    }
+
+    fn ends(&mut self, term: Term) {
+        self.term(term);
         let dead = self.new_block();
         self.switch_to(dead);
     }
@@ -542,10 +605,15 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         }
         for stmt in &data.statements {
             self.set_place(stmt.source_info);
-            self.lower_statement(stmt);
+            for v in self.with_temps(|fx| fx.lower_statement(stmt)) {
+                self.mark_life(v, false);
+            }
         }
         self.set_place(data.terminator.source_info);
-        self.lower_terminator(bb, &data.terminator);
+        let temps = self.with_temps(|fx| fx.lower_terminator(bb, &data.terminator));
+        if !temps.is_empty() {
+            self.over.extend(data.terminator.successors().map(|to| (to, temps.clone())));
+        }
     }
 
     fn lower_statement(&mut self, stmt: &mir::Statement<'tcx>) {
@@ -576,9 +644,12 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     self.memcpy_dyn(dst, src, bytes, false);
                 }
             },
+            StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
+                if let Some(p) = self.slot_of(*local) {
+                    self.mark_life(p, matches!(stmt.kind, StatementKind::StorageLive(_)));
+                }
+            }
             StatementKind::FakeRead(..)
-            | StatementKind::StorageLive(_)
-            | StatementKind::StorageDead(_)
             | StatementKind::PlaceMention(_)
             | StatementKind::AscribeUserType(..)
             | StatementKind::Coverage(_)

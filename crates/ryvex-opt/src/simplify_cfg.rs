@@ -19,7 +19,7 @@ use crate::util::{
     unique_succs,
 };
 use ryvex_ir::analysis::{Cfg, DomTree, possible_bits};
-use ryvex_ir::{Block, DebugValue, Function, Inst, Term, Value};
+use ryvex_ir::{Block, DebugValue, Function, Inst, Life, Term, Value, is_life_mark, life_mark};
 use std::collections::HashMap;
 
 /// Runs the pass. Returns whether the function changed.
@@ -431,15 +431,22 @@ pub(crate) enum Ways {
 /// other ways may not be the one they gave; its scope is what the ways that
 /// meet there say). A variable, or an inlined call, whose scope they start
 /// before a loop is in scope in it: nothing else would say so. The marks of
-/// the place of a call are left: the block holds no call.
+/// the place of a call are left: the block holds no call. So are those of
+/// where what is in a slot starts, unless every way goes through them; it
+/// may have ended where some do.
 pub(crate) fn carry_marks(f: &mut Function, t: Block, mut marks: Vec<Value>, ways: Ways) {
+    // What is in a slot has ended on the ways through the block.
+    let ends = |&m: &Value| life_mark(f.inst(m)).filter(|l| l.1 != Life::Starts).map(|l| l.0);
+    let ended: Vec<Value> = if ways == Ways::This { vec![] } else { marks.iter().filter_map(ends).collect() };
     marks.retain(|&m| {
-        let call = matches!(f.inst(m), Inst::Debug(_, DebugValue::Line(..)));
+        let call =
+            matches!(f.inst(m), Inst::Debug(_, DebugValue::Line(..))) || ways != Ways::This && is_life_mark(f.inst(m));
         if call {
             *f.inst_mut(m) = Inst::Nop;
         }
         !call
     });
+    marks.extend(ended.into_iter().map(|s| f.add_inst(Life::MayEnd.mark(s), None)));
     if marks.is_empty() {
         return;
     }
@@ -456,13 +463,17 @@ pub(crate) fn carry_marks(f: &mut Function, t: Block, mut marks: Vec<Value>, way
         let mut last: Vec<(u32, Value)> = vec![];
         for &m in &marks {
             let Inst::Debug(var, _) = *f.inst(m) else { continue };
+            if is_life_mark(f.inst(m)) {
+                continue;
+            }
             match last.iter_mut().find(|l| l.0 == var) {
                 Some(l) => l.1 = m,
                 None => last.push((var, m)),
             }
         }
+        let life: Vec<Value> = marks.iter().copied().filter(|&m| is_life_mark(f.inst(m))).collect();
         for &m in &marks {
-            if !last.iter().any(|l| l.1 == m) {
+            if !last.iter().any(|l| l.1 == m) && !life.contains(&m) {
                 *f.inst_mut(m) = Inst::Nop;
             }
         }
@@ -475,7 +486,7 @@ pub(crate) fn carry_marks(f: &mut Function, t: Block, mut marks: Vec<Value>, way
             };
             *f.inst_mut(m) = Inst::Debug(var, what);
         }
-        last.into_iter().map(|l| l.1).collect()
+        last.into_iter().map(|l| l.1).chain(life).collect()
     };
     let at = phi_count(f, t);
     f.block_mut(t).insts.splice(at..at, kept);

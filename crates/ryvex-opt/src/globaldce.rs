@@ -99,13 +99,17 @@ fn sweep(m: &mut Module, inner: &HashMap<String, String>) -> bool {
             }
         }
     }
-    let count = |m: &Module| (m.functions.len(), m.data.len(), m.aliases.len(), m.weak_refs.len(), m.fixed.len());
+    let count = |m: &Module| {
+        let lists = m.weak_refs.len() + m.fixed.len() + m.nounwind.len();
+        (m.functions.len(), m.data.len(), m.aliases.len(), lists)
+    };
     let before = count(m);
     m.functions.retain(|f| live.contains(&f.name));
     m.data.retain(|d| live.contains(&d.name));
     m.aliases.retain(|a| live.contains(&a.name));
     m.weak_refs.retain(|w| live.contains(w));
     m.fixed.retain(|w| live.contains(w));
+    m.nounwind.retain(|w| live.contains(w));
     m.used.retain(|u| live.contains(&u.symbol));
     before != count(m)
 }

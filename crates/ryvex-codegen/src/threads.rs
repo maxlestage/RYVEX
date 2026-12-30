@@ -27,7 +27,11 @@
 //!   `__ryvex_atomic_cas_N(addr, expected, new) -> (old, written)` (N =
 //!   1, 2, 4, 8; `written`, a second result, is 1 if it wrote `new`),
 //!   and `__ryvex_atomic_fence()`: sequentially consistent, whatever
-//!   order a program asks for.
+//!   order a program asks for. On the targets that make them in place
+//!   ([`crate::atomics`]) alone, `__ryvex_atomic_put_N(addr, value)` is a
+//!   store that orders what is before it only (`release` or less), and
+//!   `__ryvex_atomic_order()` a fence that is not of the whole program's
+//!   order (`acquire`, `release` or both).
 //! - `__ryvex_barrier_NAME_K()`: one barrier instruction of the processor,
 //!   with the number `K` ([`barrier_of_name`]): on AArch64 `isb`, `dmb` and
 //!   `dsb`, on LoongArch64 `ibar` and `dbar`. The return that follows it in
@@ -179,16 +183,17 @@ pub fn check(module: &Module, target: crate::Target, executable: bool) -> crate:
 }
 
 /// Reads the name of an atomic operation: the operation (`load`,
-/// `store`, `swap`, `add`, `cas`, `fence`) and the size in bytes (0 for
-/// the fence).
+/// `store`, `put`, `swap`, `add`, `cas`, `fence`, `order`) and the size in
+/// bytes (0 for the fences).
 pub fn atomic_of_name(name: &str) -> Option<(&str, u32)> {
     let rest = name.strip_prefix("__ryvex_atomic_")?;
-    if rest == "fence" {
-        return Some(("fence", 0));
+    if matches!(rest, "fence" | "order") {
+        return Some((rest, 0));
     }
     let (op, size) = rest.rsplit_once('_')?;
     let size: u32 = size.parse().ok()?;
-    (matches!(op, "load" | "store" | "swap" | "add" | "cas") && matches!(size, 1 | 2 | 4 | 8)).then_some((op, size))
+    (matches!(op, "load" | "store" | "put" | "swap" | "add" | "cas") && matches!(size, 1 | 2 | 4 | 8))
+        .then_some((op, size))
 }
 
 /// Reads the name of a barrier: its instruction and the number there, below

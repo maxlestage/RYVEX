@@ -190,6 +190,9 @@ pub enum AtomicOp {
     Load,
     /// Writes the operand, of the type of the object, which is the value.
     Store,
+    /// The same, of an order that is not the whole program's (`release` or
+    /// `relaxed`), where the target has a cheaper way for it.
+    Put,
     /// Writes the operand and gives the value from before it.
     Swap,
     /// Writes what the operation gives of the value of the object and the
@@ -207,6 +210,11 @@ pub enum AtomicOp {
     CompareExchange,
     /// A full barrier: no object, no value.
     Fence,
+    /// One that is less, as [`AtomicOp::Put`].
+    Order,
+    /// One for this thread alone (`atomic_signal_fence`): nothing but the
+    /// order of the accesses as they are written.
+    Signal,
 }
 
 /// What an [`AtomicOp::Update`] computes.
@@ -806,6 +814,9 @@ pub struct Unit {
     /// The widest atomic operation of the target, in bytes: 0 where there is
     /// none ([`ryvex_codegen::threads::atomic_bytes`]).
     pub atomic_bytes: u32,
+    /// Whether it has [`AtomicOp::Put`] and [`AtomicOp::Order`]
+    /// ([`ryvex_codegen::atomics::in_place`]).
+    pub atomic_orders: bool,
     /// The operations on 16 bytes are made of the instruction of the target
     /// ([`ryvex_codegen::threads::CAS_16`]), as clang has it: on AArch64, on
     /// x86-64 for macOS, and for Windows too, where clang calls libatomic,

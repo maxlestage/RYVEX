@@ -151,16 +151,7 @@ pub fn barriers<'a>(f: &'a Function, target: &str, assembler: bool) -> Result<Co
         let at = g.blocks[b].insts.iter().position(|&x| x == v).expect("placed");
         let mut new = vec![];
         if asm.has_effects() {
-            let barrier = Asm {
-                template: String::new(),
-                intel: false,
-                volatile: true,
-                memory: true,
-                anywhere: false,
-                operands: vec![],
-                clobbers: vec![],
-            };
-            new.push(g.add_inst(Inst::Asm(Box::new(barrier)), None));
+            new.push(g.add_inst(Inst::Asm(Box::new(Asm::barrier())), None));
         }
         let mut number = 0;
         for (i, o) in asm.operands.iter().enumerate() {

@@ -41,10 +41,11 @@ fn invokes(f: &Function) -> usize {
     f.blocks.iter().filter(|b| matches!(b.term, Term::Invoke(..))).count()
 }
 
-/// A function with every construct: two calls that may unwind, one with a
+/// A function with every construct (another module may put its own @twice in
+/// the place of this one, which may then unwind): two calls that may unwind, one with a
 /// result, a landing block that compares the selector, a cleanup that
 /// resumes, slots written before the calls and read in the landing blocks.
-const GUARDED: &str = "fn @twice(i64) -> i64 {
+const GUARDED: &str = "weak fn @twice(i64) -> i64 {
 b0:
   v0:i64 = param 0
   v1:i64 = add v0, v0
@@ -173,15 +174,21 @@ fn the_optimizer_keeps_the_landing_blocks() {
         optimize(&mut after, level);
         check_same(&before, &after);
         check_guarded(&after);
+        // Where @twice is what it is, no exception leaves it.
+        let mut known = parsed(&GUARDED.replace("weak ", ""));
+        optimize(&mut known, level);
+        check_same(&before, &known);
+        assert_eq!(invokes(known.function("guarded").unwrap()), 0, "{known}");
         assert_eq!(interp::run(&after, "main", &[], FUEL).unwrap().code, (3 * 2 + 5) * 2 + (3 * 2 + 5));
     }
 }
 
 /// A slot read in a landing block that two calls unwind to, with another
-/// value before each: the value would need a phi there, and an unwinding
-/// edge copies nothing. The slot stays; the one written once does not.
+/// value before each: the value needs a phi, and an unwinding edge copies
+/// nothing. Each call gets a landing block of its own, which jumps to what
+/// was the common one, with the phi; a slot written once needs none.
 #[test]
-fn mem2reg_leaves_a_slot_that_needs_a_phi_in_a_landing_block() {
+fn mem2reg_gives_each_call_a_landing_block_where_a_slot_needs_a_phi() {
     let m = apply(
         "export fn @main() -> i64 personality @p {
 b0:
@@ -216,12 +223,25 @@ b0:
         mem2reg::run,
     );
     let f = m.function("main").unwrap();
-    assert_eq!(count(f, |i| matches!(i, Inst::Slot { .. })), 1, "{f}");
-    assert_eq!(count(f, |i| matches!(i, Inst::Phi(_))), 0, "{f}");
-    assert_eq!(count(f, |i| matches!(i, Inst::Load(..))), 2, "{f}");
-    let landing =
-        f.blocks.iter().position(|b| b.insts.first().is_some_and(|&v| matches!(f.inst(v), Inst::LandingPad { .. })));
-    assert!(matches!(f.inst(f.blocks[landing.unwrap()].insts[0]), Inst::LandingPad { .. }));
+    assert_eq!(count(f, |i| matches!(i, Inst::Slot { .. } | Inst::Load(..) | Inst::Store(..))), 0, "{f}");
+    let of = |f: &Function| {
+        let pads: Vec<Block> =
+            f.block_ids().filter(|&b| f.is_landing(b)).inspect(|&b| assert!(f.block(b).insts.len() <= 2)).collect();
+        let to: Vec<Vec<Block>> = pads.iter().map(|&b| f.block(b).term.successors()).collect();
+        (pads.len(), to)
+    };
+    let (pads, to) = of(f);
+    assert_eq!((pads, &to[0]), (2, &to[1]), "{f}");
+    // (The exception itself is read by nothing.)
+    let value = |i: &Inst| matches!(i, Inst::Phi(incoming) if !incoming.iter().any(|e| matches!(f.inst(e.1), Inst::LandingPad { .. })));
+    assert_eq!(count(f, value), 1, "{f}");
+    // They stay apart: they give the phi other values. With the same ones,
+    // they are put together again.
+    let mut again = f.clone();
+    assert!(!landings::run(&mut again), "{again}");
+    let same = apply(&m.to_string().replacen("iconst 2", "iconst 1", 1), |f| gvn::run(f) | landings::run(f));
+    let f = same.function("main").unwrap();
+    assert_eq!((of(f).0, invokes(f)), (1, 2), "{f}");
     assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 4);
 }
 
@@ -343,8 +363,8 @@ b2:
 }
 ";
 
-/// The call of an invoke is not inlined; a function with landing pads is,
-/// at a plain call, and gives its caller its personality.
+/// The call of an invoke is inlined like another one; a function with landing
+/// pads is, and gives its caller its personality.
 #[test]
 fn inline_and_calls_that_may_unwind() {
     let text = format!(
@@ -361,16 +381,41 @@ b0:
     inline::run(&mut after);
     check_same(&before, &after);
     let f = after.function("main").unwrap();
-    // @catcher came with its invoke of @small, which stays a call; the
-    // plain call of @small is gone.
-    assert_eq!(f.personality.as_deref(), Some("__gxx_personality_v0"), "{f}");
-    assert_eq!(invokes(f), 1, "{f}");
-    assert_eq!(count(f, |i| matches!(i, Inst::Call(n, ..) if n == "small")), 1, "{f}");
-    assert_eq!(count(f, |i| matches!(i, Inst::Call(n, ..) if n == "catcher")), 0, "{f}");
-    assert_eq!(count(f, |i| matches!(i, Inst::LandingPad { .. })), 1, "{f}");
+    // @small unwinds nowhere: nothing is left of the landing block.
+    assert_eq!((invokes(f), count(f, |i| matches!(i, Inst::Call(..)))), (0, 0), "{f}");
     let g = after.function("catcher").unwrap();
-    assert_eq!((invokes(g), count(g, |i| matches!(i, Inst::Call(..)))), (1, 1), "{g}");
+    assert_eq!((invokes(g), count(g, |i| matches!(i, Inst::Call(..)))), (0, 0), "{g}");
     assert_eq!(interp::run(&after, "main", &[], FUEL).unwrap().code, 42);
+    // A call it makes that may unwind goes where that of the invoke went.
+    let text = text.replace("  v2:i64 = add v0, v1\n", "  v2:i64 = call @other(v0)\n")
+        + "\nweak fn @other(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  v1:i64 = iconst 1\n  v2:i64 = add v0, v1\n  ret v2\n}";
+    let before = parsed(&text);
+    let mut after = before.clone();
+    inline::run(&mut after);
+    check_same(&before, &after);
+    let f = after.function("main").unwrap();
+    assert_eq!(f.personality.as_deref(), Some("__gxx_personality_v0"), "{f}");
+    // (The second call of @small is a plain one.)
+    assert_eq!((invokes(f), count(f, |i| matches!(i, Inst::LandingPad { .. }))), (1, 1), "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Call(n, ..) if n == "other")), 2, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Call(..))), 2, "{f}");
+}
+
+/// What the backends make of a volatile access or of an atomic operation is
+/// no call: inlined under an invoke, it does not become one.
+#[test]
+fn inline_leaves_the_accesses_of_backends_plain() {
+    let of = |access: &str| CALLEES.replace("  v2:i64 = add v0, v1\n", &format!("  v2:i64 = {access}\n"));
+    let (volatile, atomic) = (of("call @volatile.load.i64(v3)"), of("call @__ryvex_atomic_add_8(v3, v0)"));
+    for text in [volatile, atomic, of("call @other(v3)")] {
+        let text = text.replacen("  v1:i64 = iconst 1\n", "  v3:ptr = bitcast v0\n", 1);
+        let mut m = parsed(&text);
+        inline::run(&mut m);
+        verify::module(&m).unwrap();
+        let f = m.function("catcher").unwrap();
+        assert_eq!(count(f, |i| matches!(i, Inst::Call(..))), 1, "{f}");
+        assert_eq!(invokes(f), usize::from(text.contains("@other")), "{f}");
+    }
 }
 
 /// A caller with another personality could not read the clauses of the
@@ -486,13 +531,13 @@ b6:
   v14:i64 = load v3
   ret v14
 }
-fn @step(i64) -> i64 {
+weak fn @step(i64) -> i64 {
 b0:
   v0:i64 = param 0
   v1:i64 = mul v0, v0
   ret v1
 }
-fn @check(i64) {
+weak fn @check(i64) {
 b0:
   ret
 }";
@@ -578,7 +623,7 @@ fn funclets_stay_functions_that_share_a_record() {
         assert_eq!((f.funclets.clone(), invokes(f)), (before.function("f").unwrap().funclets.clone(), 1));
         let record = f.funclet_record().unwrap();
         let of_record = |i: &Inst| matches!(i, Inst::Load(base, _) if *base == record);
-        assert_eq!((count(f, of_record), count(f, |i| matches!(i, Inst::Store(..)))), (4, 2), "{after}");
+        assert_eq!((count(f, of_record), count(f, |i| matches!(i, Inst::Store(..)))), (2, 2), "{after}");
         let cleanup = after.function("f.cleanup").unwrap();
         assert_eq!(count(cleanup, |i| matches!(i, Inst::Store(..))), 1, "{after}");
         assert_eq!(count(after.function("main").unwrap(), |i| matches!(i, Inst::Call(..))), 1, "{after}");

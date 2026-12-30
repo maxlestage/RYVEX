@@ -166,7 +166,7 @@ pub fn run(f: &mut Function) -> bool {
     changed |= pool.finish(f);
     remove_marked(f, &dead);
     for &b in &cfg.rpo {
-        changed |= simplify_branch(f, b) || crate::extended::switch(f, b);
+        changed |= simplify_branch(f, b) || crate::extended::switch(f, b) || impossible_cases(f, b);
     }
     changed |= crate::extended::phis(f);
     changed |= vector_phis(f);
@@ -278,7 +278,7 @@ fn simplify_branch(f: &mut Function, b: ryvex_ir::Block) -> bool {
         None => {}
     }
     // Always taken: `simplify_cfg` makes a jump of the branch on a constant.
-    if !matches!(f.inst(c), Inst::Iconst(_)) && never_zero(f, c, 4) {
+    if !matches!(f.inst(c), Inst::Iconst(_)) && (never_zero(f, c, 4) || not_null(f, c, 8)) {
         let k = f.add_inst(Inst::Iconst(1), Some(Type::I8));
         f.block_mut(b).insts.push(k);
         f.block_mut(b).term = Term::Br(k, t, e);
@@ -290,6 +290,151 @@ fn simplify_branch(f: &mut Function, b: ryvex_ir::Block) -> bool {
     }
     f.block_mut(b).term = if cond == ICond::Ne { Term::Br(x, t, e) } else { Term::Br(x, e, t) };
     true
+}
+
+/// Takes out of a `switch` the cases that its number, by the bits it may
+/// have ([`possible_bits`]), is never.
+fn impossible_cases(f: &mut Function, b: ryvex_ir::Block) -> bool {
+    let Term::Switch(x, cases, _) = &f.block(b).term else { return false };
+    let bits = possible_bits(f, *x, 6);
+    let never = |k: u64| k & !bits != 0;
+    if !cases.iter().any(|c| never(c.0)) {
+        return false;
+    }
+    let gone: Vec<ryvex_ir::Block> = cases.iter().filter(|c| never(c.0)).map(|c| c.1).collect();
+    if let Term::Switch(_, cases, _) = &mut f.block_mut(b).term {
+        cases.retain(|c| !never(c.0));
+    }
+    for to in gone {
+        crate::util::drop_phi_entries_if_no_edge(f, to, b);
+    }
+    true
+}
+
+/// The side of the `or` of `v` that has all of the bits `kept` it may have,
+/// when the other has none: two halves put together, of which one is read.
+fn one_half(f: &Function, v: Value, kept: u64) -> Option<Value> {
+    let Inst::Bin(BinOp::Or, a, b, _) = *f.inst(v) else { return None };
+    let without = |x: Value| possible_bits(f, x, 4) & kept == 0;
+    match (without(a), without(b)) {
+        (true, _) => Some(b),
+        (_, true) => Some(a),
+        _ => None,
+    }
+}
+
+/// Bits of a value that are those of another one: `v` is `(of shifted left by
+/// left) & mask` in the bits that were asked for.
+#[derive(Clone, Copy)]
+struct Part {
+    of: Value,
+    left: i32,
+    mask: u64,
+}
+
+/// The value the bits `asked` of `v` come from, through shifts, masks,
+/// extensions and pieces put together with `or`: halves of a number cut and
+/// put together again are that number. `budget`: the instructions left to
+/// look at.
+fn part(f: &Function, v: Value, asked: u64, budget: &mut u32) -> Part {
+    let whole = Part { of: v, left: 0, mask: u64::MAX };
+    let Some(ty) = f.ty(v).filter(|&t| t.is_int() && t != Type::Ptr) else { return whole };
+    let whole = Part { mask: ty.mask(), ..whole };
+    if *budget == 0 {
+        return whole;
+    }
+    *budget -= 1;
+    let int = |x: Value| f.ty(x).filter(|&t| t.is_int() && t != Type::Ptr);
+    let amount = |k: Value| int_const(f, k).filter(|&k| k < u64::from(ty.bits())).map(|k| k as u32);
+    match *f.inst(v) {
+        Inst::Cast(CastOp::Trunc, x) if int(x).is_some() => {
+            let p = part(f, x, asked & ty.mask(), budget);
+            Part { mask: p.mask & ty.mask(), ..p }
+        }
+        Inst::Cast(CastOp::Zext, x) if let Some(t) = int(x) => {
+            let p = part(f, x, asked & t.mask(), budget);
+            Part { mask: p.mask & t.mask(), ..p }
+        }
+        Inst::Bin(BinOp::And, x, k, _) if let Some(k) = int_const(f, k) => {
+            let p = part(f, x, asked & k, budget);
+            Part { mask: p.mask & k, ..p }
+        }
+        Inst::Bin(BinOp::LShr, x, k, _) if let Some(k) = amount(k) => {
+            let p = part(f, x, (asked << k) & ty.mask(), budget);
+            Part { left: p.left - k as i32, mask: (p.mask & ty.mask()) >> k, ..p }
+        }
+        Inst::Bin(BinOp::Shl, x, k, _) if let Some(k) = amount(k) => {
+            let p = part(f, x, (asked & ty.mask()) >> k, budget);
+            Part { left: p.left + k as i32, mask: (p.mask << k) & ty.mask(), ..p }
+        }
+        Inst::Bin(BinOp::Or, x, y, _) => {
+            let (bx, by) = (possible_bits(f, x, 4), possible_bits(f, y, 4));
+            if by & asked == 0 {
+                return part(f, x, asked, budget);
+            }
+            if bx & asked == 0 {
+                return part(f, y, asked, budget);
+            }
+            let (p, q) = (part(f, x, asked & bx, budget), part(f, y, asked & by, budget));
+            if p.of == q.of && p.left == q.left {
+                // (Of the bits a side was not asked for, nothing is said.)
+                Part { mask: p.mask & bx | q.mask & by, ..p }
+            } else {
+                whole
+            }
+        }
+        _ => whole,
+    }
+}
+
+/// `v`, made of bits of one other value ([`part`]), as that value or one
+/// instruction on it.
+fn from_part(f: &mut Function, v: Value, pool: &mut ConstPool) -> Option<Simple> {
+    let ty = f.ty(v).filter(|&t| t.is_int() && t != Type::Ptr)?;
+    let p = part(f, v, ty.mask(), &mut 40);
+    if p.of == v {
+        return None;
+    }
+    if p.mask & ty.mask() == 0 {
+        // Every bit went out.
+        return Some(Simple::Const(0));
+    }
+    let from = f.ty(p.of)?;
+    // The bits of `of` that are there: none is lost by the shift.
+    let new = if p.left == 0 {
+        match (p.mask == ty.mask(), p.mask == from.mask()) {
+            (true, true) => return Some(Simple::Value(p.of)),
+            (true, _) if from.bits() > ty.bits() => Inst::Cast(CastOp::Trunc, p.of),
+            (_, true) if from.bits() < ty.bits() => Inst::Cast(CastOp::Zext, p.of),
+            // (Nothing is gained by the mask it is already.)
+            _ if matches!(*f.inst(v), Inst::Bin(BinOp::And, a, _, _) if a == p.of) => return None,
+            _ if from == ty => {
+                let k = pool.before(f, ty, Inst::Iconst(p.mask));
+                Inst::Bin(BinOp::And, p.of, k, Wrap::NONE)
+            }
+            _ => return None,
+        }
+    } else if p.left < 0 && from.bits() >= ty.bits() {
+        let k = (-p.left) as u32;
+        let rest = from.mask().checked_shr(k).unwrap_or(0);
+        if p.mask != rest & ty.mask() {
+            return None;
+        }
+        // (Its low half alone takes no instruction.)
+        let itself = |x: Value| x == p.of || matches!(*f.inst(x), Inst::Cast(CastOp::Trunc, y) if y == p.of);
+        let by = match *f.inst(v) {
+            Inst::Bin(BinOp::LShr, x, _, _) if itself(x) => return None,
+            Inst::Cast(CastOp::Trunc, x) if matches!(*f.inst(x), Inst::Bin(BinOp::LShr, y, _, _) if itself(y)) => {
+                return None;
+            }
+            _ => pool.before(f, from, Inst::Iconst(u64::from(k))),
+        };
+        let down = Inst::Bin(BinOp::LShr, p.of, by, Wrap::NONE);
+        if from == ty { down } else { Inst::Cast(CastOp::Trunc, pool.before(f, from, down)) }
+    } else {
+        return None;
+    };
+    (new != *f.inst(v)).then_some(Simple::Inst(new))
 }
 
 fn is_zeros(f: &Function, v: Value) -> bool {
@@ -308,6 +453,11 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool, uses: &[u32]) -> O
         && let Some(bits) = eval(f, &inst, Some(ty), |a| const_bits(f, a))
     {
         return Some(Simple::Const(bits));
+    }
+    if let Inst::Bin(BinOp::Or | BinOp::LShr | BinOp::And, ..) | Inst::Cast(CastOp::Trunc, _) = inst
+        && let Some(new) = from_part(f, v, pool)
+    {
+        return Some(new);
     }
     match inst {
         Inst::Copy(a) => Some(Simple::Value(a)),
@@ -1127,6 +1277,15 @@ fn simplify_int_bin(
     if op.is_commutative() && ca.is_some() && cb.is_none() {
         return Some(Simple::Inst(Inst::Bin(op, b, a, wrap)));
     }
+    if let (And | LShr, Some(k)) = (op, cb) {
+        let kept = match op {
+            And => k,
+            _ => mask.checked_shl(k as u32).unwrap_or(0) & mask,
+        };
+        if let Some(half) = one_half(f, a, kept) {
+            return Some(Simple::Inst(Inst::Bin(op, half, b, wrap)));
+        }
+    }
     if a == b {
         match op {
             Sub | Xor => return Some(Simple::Const(0)),
@@ -1588,6 +1747,11 @@ fn amount(f: &mut Function, b: Value, low: u64, pool: &mut ConstPool, uses: &[u3
 }
 
 fn simplify_cast(f: &Function, op: CastOp, a: Value, ty: Type) -> Option<Simple> {
+    if op == CastOp::Trunc
+        && let Some(half) = one_half(f, a, ty.mask())
+    {
+        return Some(Simple::Inst(Inst::Cast(op, half)));
+    }
     let Inst::Cast(inner, x) = *f.inst(a) else { return None };
     let tx = f.ty(x)?;
     let ta = f.ty(a)?;

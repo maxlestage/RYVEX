@@ -595,7 +595,7 @@ fn walk(prog: &Prog, frame: &mut Frame, st: &mut State, target: Target) -> Resul
                 let x = known(*x)?;
                 cases.iter().find(|c| c.0 == x).map_or(*default, |c| c.1)
             }
-            Term::Trap => return Err(format!("@{}: trap in {}", f.name, frame.block)),
+            Term::Trap | Term::Unreachable => return Err(format!("@{}: trap in {}", f.name, frame.block)),
             // As the interpreter: a call that returns goes on, nothing unwinds.
             Term::Invoke(next, _) => *next,
             Term::Resume(_) => return Err(format!("@{}: resume in {}: unwinding is not traced", f.name, frame.block)),

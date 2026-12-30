@@ -780,6 +780,7 @@ pub fn write_term(w: &mut Writer, t: &Term) {
             w.block(*default);
         }
         Term::Trap => w.u8(4),
+        Term::Unreachable => w.u8(7),
         Term::Invoke(a, b) => {
             w.u8(5);
             w.block(*a);
@@ -810,6 +811,7 @@ fn read_term(r: &mut Reader) -> Result<Term> {
         4 => Term::Trap,
         5 => Term::Invoke(r.block()?, r.block()?),
         6 => Term::Resume(r.value()?),
+        7 => Term::Unreachable,
         _ => return Err(bad()),
     })
 }
@@ -1230,7 +1232,7 @@ pub fn read(bytes: &[u8]) -> Result<Function> {
 
 /// The bytes of a whole module: its data objects, its functions, the
 /// symbols that may be absent, the functions of other modules without
-/// variable arguments, its aliases, the functions the loader
+/// variable arguments, those no exception leaves, its aliases, the functions the loader
 /// chooses, then the symbols kept though nothing names them.
 pub fn module(m: &Module) -> Vec<u8> {
     let mut w = Writer::new();
@@ -1242,6 +1244,8 @@ pub fn module(m: &Module) -> Vec<u8> {
     m.weak_refs.iter().for_each(|s| w.str(s));
     w.uint(m.fixed.len() as u64);
     m.fixed.iter().for_each(|s| w.str(s));
+    w.uint(m.nounwind.len() as u64);
+    m.nounwind.iter().for_each(|s| w.str(s));
     w.uint(m.aliases.len() as u64);
     m.aliases.iter().for_each(|a| write_alias(&mut w, a));
     w.uint(m.ifuncs.len() as u64);
@@ -1274,6 +1278,10 @@ pub fn read_module(bytes: &[u8]) -> Result<Module> {
     let n = r.count()?;
     for _ in 0..n {
         m.fixed.push(r.str()?);
+    }
+    let n = r.count()?;
+    for _ in 0..n {
+        m.nounwind.push(r.str()?);
     }
     let n = r.count()?;
     for _ in 0..n {

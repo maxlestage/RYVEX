@@ -941,6 +941,7 @@ impl Parser {
                 emulated_tls: target.emulated_tls(),
                 elf_tls: target.native_tls(),
                 atomic_bytes: ryvex_codegen::threads::atomic_bytes(target),
+                atomic_orders: ryvex_codegen::atomics::in_place(target.arch),
                 atomic_pair: arch == Arch::Aarch64 || arch == Arch::X86_64 && !os.elf(),
                 ..Unit::default()
             },

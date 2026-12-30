@@ -2422,6 +2422,17 @@ impl Lower<'_> {
         self.e(Inst::TableBr { to, table: number, targets });
     }
 
+    /// The end of the block `b`, which the program never comes to: nothing
+    /// after a call, which does not return.
+    fn end(&self, b: Block) -> Inst {
+        let f = &self.p.func;
+        let last = f.block(b).insts.iter().rev().map(|&v| f.inst(v)).find(|i| !matches!(i, I::Debug(..)));
+        match last {
+            Some(i) if i.is_call() && self.conv.os() != Os::Windows => Inst::End,
+            _ => Inst::Brk,
+        }
+    }
+
     fn term(&mut self, b: Block) {
         let f = &self.p.func;
         let next = self.p.next_block(b);
@@ -2534,10 +2545,18 @@ impl Lower<'_> {
                 self.e(Inst::B { target })
             }
             Term::Trap => self.e(Inst::Brk),
+            Term::Unreachable => {
+                let end = self.end(b);
+                self.e(end)
+            }
             // The call is the last of the block, its results are copied.
             Term::Invoke(to, landing) => {
                 let block = self.block_index(landing);
                 self.e(Inst::UnwindTo { block });
+                let next = self.p.func.block(to);
+                if next.term == Term::Unreachable && next.insts.is_empty() && self.conv.os() != Os::Windows {
+                    return self.e(Inst::End);
+                }
                 let target = self.block_index(to);
                 self.e(Inst::B { target })
             }
@@ -2547,7 +2566,7 @@ impl Lower<'_> {
                 let x0 = Reg::phys(X0);
                 self.e(Inst::Mov { wide: true, dst: x0, src: r });
                 self.e(Inst::CallSym { sym: "_Unwind_Resume".into(), args: vec![x0], rets: vec![] });
-                self.e(Inst::Brk)
+                self.e(if self.conv.os() == Os::Windows { Inst::Brk } else { Inst::End })
             }
         }
     }

@@ -258,7 +258,7 @@ fn skip_number(src: &[u8], start: usize) -> usize {
     pos
 }
 
-const TERMS: [&str; 7] = ["ret", "jump", "br", "switch", "trap", "invoke", "resume"];
+const TERMS: [&str; 8] = ["ret", "jump", "br", "switch", "trap", "unreachable", "invoke", "resume"];
 
 const OPS: [&str; 27] = [
     "param",

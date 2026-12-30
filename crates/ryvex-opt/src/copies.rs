@@ -458,6 +458,12 @@ fn share(f: &mut Function, an: &Analysis, pair: Pair) {
     let mut replaced = Replacements::new(f);
     replaced.set(whole, to);
     let mut dead = vec![false; f.insts.len()];
+    // Where one starts or ends says nothing of both.
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        if ryvex_ir::life_mark(f.inst(v)).is_some_and(|(s, _)| s == whole || s == other) {
+            dead[v.index()] = true;
+        }
+    }
     for v in copies {
         // A copy gives the address it wrote.
         let (d, ..) = memory_call(f, v).expect("a copy");

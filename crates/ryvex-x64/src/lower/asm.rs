@@ -5,7 +5,7 @@ use super::*;
 use ryvex_asm::Machine;
 use ryvex_asm::assign::Pool;
 use ryvex_asm::gotos::Goto;
-use ryvex_asm::statement::{Statement, Target, is_free, prepare};
+use ryvex_asm::statement::{Statement, Target, is_free, keeps_leaf, prepare};
 use ryvex_codegen::regalloc::Access;
 use ryvex_ir::AsmOperand;
 
@@ -98,7 +98,17 @@ impl Lower<'_> {
         let clobbers = statement.clobbers.iter().fold(0, |m, &r| m | 1u128 << asm_reg(r).num());
         let outputs = statement.outputs.clone();
         let labels = vec![];
-        self.e(Inst::Asm(Box::new(Inline { statement, slots, uses, defs, free: None, clobbers, wide, labels })));
+        self.e(Inst::Asm(Box::new(Inline {
+            statement,
+            slots,
+            uses,
+            defs,
+            free: None,
+            calm: keeps_leaf(asm),
+            clobbers,
+            wide,
+            labels,
+        })));
         let mut values: Vec<(Value, Type, Reg)> = vec![];
         for (x, n) in self.asm_values(v, outputs.len()) {
             let (t, r) = outputs[n];
@@ -158,7 +168,17 @@ impl Lower<'_> {
         let (slots, wide) = (self.asm_slots(&statement), self.asm_wide(asm));
         let clobbers = statement.clobbers.iter().fold(0, |m, &r| m | 1u128 << asm_reg(r).num());
         let free = free.then_some(operands);
-        self.e(Inst::Asm(Box::new(Inline { statement, slots, uses, defs: vec![], free, clobbers, wide, labels })));
+        self.e(Inst::Asm(Box::new(Inline {
+            statement,
+            slots,
+            uses,
+            defs: vec![],
+            free,
+            calm: false,
+            clobbers,
+            wide,
+            labels,
+        })));
         let target = self.block_index(g.next);
         self.e(Inst::Jmp { target })
     }
@@ -255,7 +275,17 @@ impl Lower<'_> {
         let wide = self.asm_wide(asm);
         let types: Vec<Type> = statement.outputs.iter().map(|o| o.0).collect();
         let free = Some(operands);
-        let inline = Inline { statement, slots, uses: vec![], defs: vec![], free, clobbers: 0, wide, labels: vec![] };
+        let inline = Inline {
+            statement,
+            slots,
+            uses: vec![],
+            defs: vec![],
+            free,
+            calm: true,
+            clobbers: 0,
+            wide,
+            labels: vec![],
+        };
         self.e(Inst::Asm(Box::new(inline)));
         for &(x, n) in &values {
             let (d, src) = (self.reg(x), results[n].expect("a register for each output"));

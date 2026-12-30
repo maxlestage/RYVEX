@@ -8,7 +8,7 @@ use super::*;
 use ryvex_asm::Machine;
 use ryvex_asm::assign::{Pool, Reg as Named};
 use ryvex_asm::gotos::Goto;
-use ryvex_asm::statement::{Statement, Target, is_free, prepare};
+use ryvex_asm::statement::{Statement, Target, is_free, keeps_leaf, prepare};
 use ryvex_codegen::regalloc::Access;
 use ryvex_ir::{AsmOperand, AsmPlace};
 
@@ -66,6 +66,7 @@ impl Lower<'_> {
                 defs: vec![],
                 free: vec![],
                 computation: false,
+                calm: true,
                 clobbers: 0,
                 labels: vec![],
             };
@@ -86,6 +87,7 @@ impl Lower<'_> {
             defs,
             free: vec![],
             computation: false,
+            calm: keeps_leaf(asm),
             clobbers,
             labels: vec![],
         })));
@@ -138,6 +140,7 @@ impl Lower<'_> {
             defs: vec![],
             free,
             computation: false,
+            calm: false,
             clobbers,
             labels,
         })));
@@ -219,8 +222,9 @@ impl Lower<'_> {
             }
         }
         let types: Vec<Type> = statement.outputs.iter().map(|o| o.0).collect();
-        let (uses, defs, computation) = (vec![], vec![], asm.is_computation());
-        let inline = Inline { statement: Some(statement), uses, defs, free, computation, clobbers: 0, labels: vec![] };
+        let (uses, defs, computation, calm) = (vec![], vec![], asm.is_computation(), keeps_leaf(asm));
+        let inline =
+            Inline { statement: Some(statement), uses, defs, free, computation, calm, clobbers: 0, labels: vec![] };
         self.e(Inst::Asm(Box::new(inline)));
         for &(x, n) in &values {
             let (d, src) = (self.reg(x), results[n].expect("a register for each output"));

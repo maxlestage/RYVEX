@@ -14,6 +14,12 @@
 //! [`Function::call_align`], else 1), and the targets that refuse a
 //! misaligned access read and write it in pieces they take.
 //!
+//! Copies and fills of up to [`MAX_WIDE`] bytes are vectors of 16 bytes, on
+//! the targets that have them ([`run_wide`], once at the end: until then the
+//! call says more than its accesses). The last vector overlaps the one before
+//! it where the size is no multiple of 16. Code that is to be small keeps the
+//! calls.
+//!
 //! `memcmp` and `bcmp` of a small constant size whose result is only compared
 //! with zero read both sides by words, the last two of which may overlap (7
 //! bytes are two words of 4): `(a0 ^ b0 | a1 ^ b1) != 0`. That of one byte is the
@@ -22,10 +28,13 @@
 //! is to be small makes one comparison at most.
 
 use crate::util::pointer_mask;
-use ryvex_ir::{BinOp, CastOp, Function, ICond, Inst, Term, Type, Value, Wrap};
+use ryvex_ir::{BinOp, CastOp, Function, ICond, Inst, Lane, Term, Type, Value, Wrap};
 
 /// The largest copy or fill inlined, in bytes.
 pub const MAX_INLINE: u64 = 32;
+
+/// The largest copy or fill written with vectors, in bytes.
+pub const MAX_WIDE: u64 = 128;
 
 /// The type of the vector that a slot of `n` bytes at `a` is read or written
 /// as, if it is one of 16 or 32 bytes: a copy of it is one access, and the
@@ -140,19 +149,25 @@ fn compare<const ANY: bool, const SMALL: bool>(f: &Function, v: Value, args: &[V
 
 fn op<const ANY: bool, const SMALL: bool>(f: &Function, v: Value) -> Option<Op> {
     let Inst::Call(name, args, _) = f.inst(v) else { return None };
+    if matches!(name.as_str(), "memcmp" | "bcmp") && args.len() == 3 && f.ty(v) == Some(Type::I32) {
+        return compare::<ANY, SMALL>(f, v, args);
+    }
+    moved(f, v).filter(|op| matches!(op, Op::Copy(.., n) | Op::Fill(.., n) if *n <= MAX_INLINE))
+}
+
+/// The copy or the fill of a constant size, not 0, that `v` calls for.
+fn moved(f: &Function, v: Value) -> Option<Op> {
+    let Inst::Call(name, args, _) = f.inst(v) else { return None };
     let konst = |x: Value| match f.inst(x) {
         Inst::Iconst(k) if f.ty(x).is_some_and(Type::is_int) => Some(*k),
         _ => None,
     };
-    if matches!(name.as_str(), "memcmp" | "bcmp") && args.len() == 3 && f.ty(v) == Some(Type::I32) {
-        return compare::<ANY, SMALL>(f, v, args);
-    }
     // The call must return nothing or the pointer it was given.
     if args.len() != 3 || f.ty(v).is_some_and(|t| t != Type::Ptr) {
         return None;
     }
     let n = konst(args[2])?;
-    if n == 0 || n > MAX_INLINE {
+    if n == 0 {
         return None;
     }
     match name.as_str() {
@@ -160,6 +175,71 @@ fn op<const ANY: bool, const SMALL: bool>(f: &Function, v: Value) -> Option<Op> 
         "memset" => Some(Op::Fill(args[0], konst(args[1])? as u8, n)),
         _ => None,
     }
+}
+
+/// Writes the copies and the fills of more than [`MAX_INLINE`] bytes, up to
+/// [`MAX_WIDE`], with vectors of 16 bytes, for a target that has them and
+/// reads them at any address. Returns whether the function changed.
+pub fn run_wide(f: &mut Function) -> bool {
+    let lanes = Type::Vector(Lane::I8);
+    let mut changed = false;
+    for b in 0..f.blocks.len() {
+        let ends = f.invoke_call(ryvex_ir::Block(b as u32));
+        let calls: Vec<(Value, Op)> = f.blocks[b]
+            .insts
+            .iter()
+            .filter(|&&v| Some(v) != ends)
+            .filter_map(|&v| moved(f, v).map(|op| (v, op)))
+            .filter(
+                |(_, op)| matches!(op, Op::Copy(.., n) | Op::Fill(.., n) if (MAX_INLINE + 1..=MAX_WIDE).contains(n)),
+            )
+            .collect();
+        for (v, op) in calls {
+            let said = f.call_align(v).unwrap_or(1);
+            let mut new = vec![];
+            let mut push = |f: &mut Function, inst, ty, align: Option<u32>| {
+                let v = f.add_inst(inst, ty);
+                if let Some(align) = align {
+                    f.set_align(v, below(align, lanes));
+                }
+                new.push(v);
+                v
+            };
+            let offsets = |n: u64| (0..n.div_ceil(16)).map(move |k| (16 * k).min(n - 16) as i32);
+            let to = match op {
+                Op::Copy(to, from, n) => {
+                    let (a, z) = (known_align(f, from).max(said), known_align(f, to).max(said));
+                    // Those of a `memmove` may overlap.
+                    let read: Vec<(i32, Value)> = offsets(n)
+                        .map(|off| (off, push(f, Inst::Load(from, off), Some(lanes), Some(at(a, off)))))
+                        .collect();
+                    for (off, x) in read {
+                        push(f, Inst::Store(x, to, off), None, Some(at(z, off)));
+                    }
+                    to
+                }
+                Op::Fill(to, byte, n) => {
+                    let z = known_align(f, to).max(said);
+                    let mut bytes = [0; 32];
+                    bytes[..16].fill(byte);
+                    let x = push(f, Inst::VConst(bytes), Some(lanes), None);
+                    for off in offsets(n) {
+                        push(f, Inst::Store(x, to, off), None, Some(at(z, off)));
+                    }
+                    to
+                }
+                Op::Compare(..) => unreachable!("a copy or a fill"),
+            };
+            let i = f.blocks[b].insts.iter().position(|&x| x == v).expect("in its block");
+            f.blocks[b].insts.splice(i..=i, new);
+            if f.ty(v).is_some() {
+                f.replace_uses(v, to);
+            }
+            f.insts[v.index()].inst = Inst::Nop;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Runs the pass, for a target that reads words at an aligned address.

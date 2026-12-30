@@ -38,7 +38,7 @@ fn never(f: &Function) -> bool {
     if !f.blocks.iter().any(|b| leaves(&b.term)) {
         return true;
     }
-    if !f.blocks.iter().any(|b| b.term == Term::Trap) {
+    if !f.blocks.iter().any(|b| b.term.stops()) {
         return false;
     }
     let cfg = Cfg::new(f);
@@ -61,7 +61,7 @@ pub fn run(m: &mut Module) -> bool {
         for f in m.functions.iter_mut().filter(|f| !crate::left_alone(f)) {
             let stops: Vec<(usize, usize)> = (0..f.blocks.len())
                 .filter_map(|b| Some((b, stop(f, &f.blocks[b].insts, &f.blocks[b].term, &known)?)))
-                .filter(|&(b, at)| f.blocks[b].term != Term::Trap || f.blocks[b].insts.len() > at + 1)
+                .filter(|&(b, at)| !f.blocks[b].term.stops() || f.blocks[b].insts.len() > at + 1)
                 .collect();
             for &(b, at) in &stops {
                 f.blocks[b].insts.truncate(at + 1);

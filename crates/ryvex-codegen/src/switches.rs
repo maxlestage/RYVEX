@@ -10,6 +10,10 @@
 //! subtracts the lowest case (if not near 0), checks the range, and jumps
 //! through a table after the code of the function, in the same section.
 //!
+//! The cases that all go to one block (`matches!` of Rust, the letters that
+//! are vowels) are one test ([`together`]): a comparison for values in a row,
+//! and for others below 64 bits, the bit of the value in a constant.
+//!
 //! The table has no relocation and is never written: it is the same in code
 //! of a fixed address and in position-independent code, for an executable or
 //! for a shared library. Each of its entries is 4 bytes, the distance
@@ -30,7 +34,7 @@
 use crate::Arch;
 use crate::regalloc::VBlock;
 use ryvex_ir::analysis::Cfg;
-use ryvex_ir::{Block, ByteOrder, Function, ICond, Inst, Term, Type, Value};
+use ryvex_ir::{BinOp, Block, ByteOrder, CastOp, Function, ICond, Inst, Term, Type, Value, Wrap};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -133,6 +137,10 @@ pub fn table(cases: &[(u64, Block)], default: Block, least: usize) -> Option<Tab
 /// have, by the bits of the values it comes from. Entries for the default
 /// block are added after the last one, at most twice as many as there are.
 pub fn whole(f: &Function, x: Value, table: &mut Table, default: Block) -> bool {
+    // No other value than those of the cases.
+    if f.block(default).term == Term::Unreachable && f.block(default).insts.is_empty() {
+        return true;
+    }
     if table.low != 0 {
         return false;
     }
@@ -171,7 +179,7 @@ pub fn split(f: &mut Function, tables: Option<usize>, address: u64) -> Vec<(Bloc
         let Term::Switch(x, cases, default) = &f.blocks[b].term else { continue };
         let (x, default) = (*x, *default);
         let Some(ty) = f.ty(x).filter(|t| t.is_int() && t.bytes() <= 8) else { continue };
-        if cases.len() <= LINEAR {
+        if cases.len() < 2 {
             continue;
         }
         // The first of the cases of one value is the one taken, and a case
@@ -182,11 +190,22 @@ pub fn split(f: &mut Function, tables: Option<usize>, address: u64) -> Vec<(Bloc
         let mut cases: Vec<(u64, Block)> = cases.iter().copied().filter(|c| c.0 & !mask == 0).collect();
         cases.sort_by_key(|c| c.0);
         cases.dedup_by_key(|c| c.0);
-        let groups = groups(&cases, tables);
         let b = Block(b as u32);
         let before = f.block(b).term.successors();
         let mut added = vec![b];
-        search(f, b, (x, ty), &groups, default, &mut added);
+        if let Some(to) = one_way(f, &cases, default) {
+            let own: Vec<u64> = cases.iter().filter(|c| c.1 == to).map(|c| c.0).collect();
+            if !together(f, b, (x, ty), &own, [to, default], address, &mut added) {
+                if cases.len() <= LINEAR {
+                    continue;
+                }
+                search(f, b, (x, ty), &groups(&cases, tables), default, &mut added);
+            }
+        } else if cases.len() <= LINEAR {
+            continue;
+        } else {
+            search(f, b, (x, ty), &groups(&cases, tables), default, &mut added);
+        }
         all.extend(added[1..].iter().map(|&a| (a, b)));
         // The phis of the successors take from the blocks added what they
         // took from the first.
@@ -208,6 +227,93 @@ pub fn split(f: &mut Function, tables: Option<usize>, address: u64) -> Vec<(Bloc
         }
     }
     all
+}
+
+/// The one block that all the cases go to but those that go where the others
+/// do, which the program may come to.
+fn one_way(f: &Function, cases: &[(u64, Block)], default: Block) -> Option<Block> {
+    let mut ways = cases.iter().map(|c| c.1).filter(|&to| to != default);
+    let to = ways.next()?;
+    let nothing = f.block(default).term == Term::Unreachable && f.block(default).insts.is_empty();
+    (ways.all(|other| other == to) && !nothing).then_some(to)
+}
+
+/// Writes at the end of the block `b` one test for all of `cases`, in order,
+/// which go to the first of `to` and the others to the second: the values
+/// from the first to the last, or bits of a number, one for each value, if
+/// that is no longer than to compare them. Gives whether it did; the block
+/// it adds goes to `added`.
+fn together(
+    f: &mut Function,
+    b: Block,
+    (x, ty): (Value, Type),
+    cases: &[u64],
+    [to, default]: [Block; 2],
+    address: u64,
+    added: &mut Vec<Block>,
+) -> bool {
+    if cases.len() < 2 {
+        return false;
+    }
+    let word = if address >> 32 == 0 { Type::I32 } else { Type::I64 };
+    let bits = u64::from(word.bits());
+    let mask = if ty == Type::Ptr { address } else { ty.mask() };
+    // The first is the one after the widest hole, going round the type: -1
+    // is next to 0.
+    let before = |i: usize| cases[i].wrapping_sub(cases[(i + cases.len() - 1) % cases.len()]) & mask;
+    let first = cases[(0..cases.len()).max_by_key(|&i| before(i)).expect("two at least")];
+    let width = cases.iter().map(|k| k.wrapping_sub(first) & mask).max().expect("two at least");
+    let row = width == cases.len() as u64 - 1;
+    // From 0 where that is as good: nothing to subtract.
+    let highest = *cases.last().expect("two at least");
+    let (low, last) = if !row && highest < bits { (0, highest) } else { (first, width) };
+    let least = if low == 0 { 3 } else { 4 };
+    if !row && (last >= bits || cases.len() < least || ty.bytes() > word.bytes() || ty == Type::Ptr) {
+        return false;
+    }
+    let mut new = vec![];
+    let mut push = |f: &mut Function, inst, ty| {
+        let v = f.add_inst(inst, Some(ty));
+        new.push(v);
+        v
+    };
+    let at = if low == 0 {
+        x
+    } else {
+        let low = push(f, Inst::Iconst(low), ty);
+        push(f, Inst::Bin(BinOp::Sub, x, low, Wrap::default()), ty)
+    };
+    let most = push(f, Inst::Iconst(last), ty);
+    let within = push(f, Inst::Icmp(ICond::Ule, at, most), Type::I8);
+    f.blocks[b.index()].insts.append(&mut new);
+    if row {
+        f.blocks[b.index()].term = Term::Br(within, to, default);
+        return true;
+    }
+    let next = f.add_block();
+    added.push(next);
+    f.blocks[b.index()].term = Term::Br(within, next, default);
+    let mut push = |f: &mut Function, inst, ty| {
+        let v = f.add_inst(inst, Some(ty));
+        new.push(v);
+        v
+    };
+    // 32 bits hold them where they are enough.
+    let word = if last < 32 { Type::I32 } else { word };
+    let set = push(f, Inst::Iconst(cases.iter().fold(0, |all, k| all | 1 << (k.wrapping_sub(low) & mask))), word);
+    let at = match ty.bytes().cmp(&word.bytes()) {
+        std::cmp::Ordering::Less => push(f, Inst::Cast(CastOp::Zext, at), word),
+        std::cmp::Ordering::Greater => push(f, Inst::Cast(CastOp::Trunc, at), word),
+        std::cmp::Ordering::Equal => at,
+    };
+    let shifted = push(f, Inst::Bin(BinOp::LShr, set, at, Wrap::default()), word);
+    let one = push(f, Inst::Iconst(1), word);
+    let bit = push(f, Inst::Bin(BinOp::And, shifted, one, Wrap::default()), word);
+    let zero = push(f, Inst::Iconst(0), word);
+    let set = push(f, Inst::Icmp(ICond::Ne, bit, zero), Type::I8);
+    f.blocks[next.index()].insts = new;
+    f.blocks[next.index()].term = Term::Br(set, to, default);
+    true
 }
 
 /// The cases as groups in the order of their values: those a table is made
@@ -250,8 +356,14 @@ fn search(
     added: &mut Vec<Block>,
 ) {
     if groups.len() <= 1 {
-        let cases = groups.first().map(|g| g.to_vec()).unwrap_or_default();
-        f.blocks[b.index()].term = Term::Switch(x.0, cases, default);
+        let mut cases = groups.first().map(|g| g.to_vec()).unwrap_or_default();
+        // Nothing to compare for those that go where the others do; a table
+        // has an entry for them.
+        if cases.len() <= LINEAR {
+            cases.retain(|c| c.1 != default);
+        }
+        f.blocks[b.index()].term =
+            if cases.is_empty() { Term::Jump(default) } else { Term::Switch(x.0, cases, default) };
         return;
     }
     let (low, high) = groups.split_at(groups.len() / 2);
@@ -545,6 +657,92 @@ mod tests {
         let f = check("i32", &mixed, Some(5));
         let tables = f.blocks.iter().filter(|b| matches!(&b.term, Term::Switch(_, c, _) if c.len() > LINEAR));
         assert_eq!(tables.count(), 1);
+    }
+
+    /// The cases of one block are one test: values in a row compared once,
+    /// bits of a number for those of a few, 0 between them or not.
+    #[test]
+    fn cases_of_one_block_are_one_test() {
+        let m = |u: i64| u as u64;
+        for (cases, compared) in [
+            (&[97u64, 101, 105, 111, 117][..], 2),
+            (&[48, 49, 50, 51, 52, 53, 54, 55, 56, 57], 1),
+            (&[41, 42], 1),
+            (&[m(-1), 0], 1),
+            (&[m(-5), m(-1), 4, 9, 50], 2),
+            (&[m(-2), m(-1), 0, 1, 2], 1),
+            (&[0, 3, 9], 2),
+            (&[0, 31, 32], 2),
+            (&[1, 40, 63], 2),
+            (&[0, 40, 64], 0),
+            (&[100, 102], 0),
+            (&[100, 102, 105], 0),
+        ] {
+            for ty in ["i64", "i32", "i16", "i8", "ptr"] {
+                let mask = match ty {
+                    "i8" => 0xff,
+                    "i16" => 0xffff,
+                    "i32" => 0xffff_ffff,
+                    _ => u64::MAX,
+                };
+                let of: Vec<String> = cases.iter().map(|k| format!("{}: b1", k & mask)).collect();
+                let text = format!(
+                    "fn @f({ty}) -> i32 {{\nb0:\n  v0:{ty} = param 0\n  switch v0, [{}], b2\nb1:\n  v1:i32 = iconst 1\n  \
+                     ret v1\nb2:\n  v2:i32 = iconst 2\n  ret v2\n}}",
+                    of.join(", ")
+                );
+                let mut f = ryvex_ir::parse::function(&text).unwrap();
+                for address in [u64::MAX, 0xffff_ffff] {
+                    if address != u64::MAX && matches!(ty, "ptr" | "i64") {
+                        continue;
+                    }
+                    let mut g = f.clone();
+                    split(&mut g, Some(5), address);
+                    ryvex_ir::verify::function(&g).unwrap();
+                    let m = ryvex_ir::Module { functions: vec![g.clone()], ..Default::default() };
+                    let near = cases.iter().flat_map(|k| {
+                        [*k, k.wrapping_sub(1), k.wrapping_add(1), k.wrapping_add(32), k.wrapping_add(64)]
+                    });
+                    for x in near.chain([mask, mask >> 1]).map(|x| x & mask) {
+                        let want = if cases.iter().any(|k| k & mask == x) { 1 } else { 2 };
+                        let got = Interpreter::new(&m).unwrap().run("f", &[x]).unwrap().code;
+                        assert_eq!(got, want, "{x} of {cases:?}\n{g}");
+                    }
+                }
+                split(&mut f, Some(5), u64::MAX);
+                let tests = f.blocks.iter().filter(|b| matches!(b.term, Term::Br(..))).count();
+                // An address is a number for a comparison alone.
+                assert!(tests == compared || ty == "ptr" && compared == 2, "{f}");
+            }
+        }
+    }
+
+    /// The half of a search whose cases go where the others do jumps there.
+    #[test]
+    fn cases_of_the_default_are_not_compared() {
+        let mut f = ryvex_ir::parse::function(
+            "fn @f(i32) -> i32 {
+b0:
+  v0:i32 = param 0
+  switch v0, [10: b2, 200: b2, 3000: b2, 40000: b1, 500000: b2, 6000000: b1], b2
+b1:
+  v1:i32 = iconst 1
+  ret v1
+b2:
+  v2:i32 = iconst 2
+  ret v2
+}",
+        )
+        .unwrap();
+        split(&mut f, None, u64::MAX);
+        ryvex_ir::verify::function(&f).unwrap();
+        let compared: usize =
+            f.blocks.iter().map(|b| if let Term::Switch(_, c, _) = &b.term { c.len() } else { 0 }).sum();
+        assert_eq!(compared, 2, "{f}");
+        for (x, y) in [(10, 2), (40000, 1), (500000, 2), (6000000, 1), (7, 2)] {
+            let m = ryvex_ir::Module { functions: vec![f.clone()], ..Default::default() };
+            assert_eq!(ryvex_ir::interp::run(&m, "f", &[x], 1000).unwrap().code, y);
+        }
     }
 
     #[test]

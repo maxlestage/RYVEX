@@ -20,7 +20,9 @@
 //! the program runs, is made a `switch` on the index (`labels.rs`).
 
 use crate::util::{const_inst, float_of, mask, pointer_bits};
-use ryvex_ir::{BinOp, ByteOrder, CastOp, Data, Function, ICond, Inst, Module, Reloc, RelocForm, Type, Value, Wrap};
+use ryvex_ir::{
+    BinOp, ByteOrder, CastOp, Data, Function, ICond, Inst, Module, Reloc, RelocForm, Term, Type, Value, Wrap,
+};
 use std::collections::{HashMap, HashSet};
 
 /// Runs the pass over every function of the module, for a little-endian
@@ -120,8 +122,8 @@ fn place(f: &Function, mut v: Value) -> Option<(&str, i64)> {
     None
 }
 
-/// The comparisons of the address of a symbol with 0, but those of the
-/// symbols `absent`, become what they give.
+/// The comparisons of the address of a symbol with 0, and the branches on
+/// one, but those of the symbols `absent`, become what they give.
 fn not_null(f: &mut Function, absent: &HashSet<&str>) -> bool {
     let mut changed = false;
     for v in f.blocks.iter().flat_map(|b| &b.insts).copied().collect::<Vec<_>>() {
@@ -130,6 +132,15 @@ fn not_null(f: &mut Function, absent: &HashSet<&str>) -> bool {
         let address = if zero(b) { a } else { b };
         if (zero(a) || zero(b)) && place(f, address).is_some_and(|(name, n)| n >= 0 && !absent.contains(name)) {
             *f.inst_mut(v) = Inst::Iconst((c == ICond::Ne) as u64);
+            changed = true;
+        }
+    }
+    for b in f.block_ids() {
+        let Term::Br(c, yes, no) = f.block(b).term else { continue };
+        if place(f, c).is_some_and(|(name, n)| n >= 0 && !absent.contains(name)) {
+            let one = f.add_inst(Inst::Iconst(1), Some(Type::I8));
+            f.block_mut(b).insts.push(one);
+            f.block_mut(b).term = Term::Br(one, yes, no);
             changed = true;
         }
     }

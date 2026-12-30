@@ -184,6 +184,7 @@ fn compile_function_unwind(
     let _cpu = ryvex_codegen::cpu::of_function(f)?;
     let f = &*ryvex_codegen::cpu::refuse_floats(f)?;
     let f = &*ryvex_codegen::asm::barriers(f, "x86-64", true)?;
+    let f = &*ryvex_codegen::atomics::inline(f, Arch::X86_64);
     // The convention of the function, and what the one of Windows passes by
     // reference: once the vectors of 32 bytes are halves, or before one is
     // looked for on the stack.
@@ -280,14 +281,44 @@ fn compile_function_unwind(
     )?;
     let mut off = -(Frame::saved_size_of(pointer, &saved) as i32);
     let top = off;
+    // A function that moves rsp keeps its outgoing arguments at rsp, the
+    // memory of its `alloca`s above them: 16 bytes of them at a time.
+    let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     let slot_places: Vec<_> =
         lowered.slots.iter().map(|&(size, align)| overalign::place(size, align, overalign::stack())).collect();
     let mut slot_offsets = vec![0; slot_places.len()];
-    for i in ryvex_codegen::stack_protector::slot_order(&prepared.func, &lowered.slot_values, false) {
+    // What the code names the most near the register the frame is reached
+    // from, in a frame of more than an offset of one byte reaches; not where
+    // the order of the slots protects the return address.
+    let bytes = slot_places.iter().map(|p| u64::from(p.bytes)).sum::<u64>() + 8 * u64::from(alloc.spill_slots);
+    let guarded = ryvex_codegen::stack_protector::guard_slot(&prepared.func).is_some();
+    let room = 128u32.saturating_sub(if pointer { -off as u32 } else { outgoing } + 16);
+    let (near_slots, near_spills) = match bytes + u64::from(outgoing) > 128 && !guarded {
+        true => inst::near(&lowered.code.blocks, &slot_places, alloc.spill_slots, room),
+        false => (vec![], vec![]),
+    };
+    let put = |off: &mut i32, i: usize, slot_offsets: &mut Vec<i32>| {
         let place = &slot_places[i];
-        off -= place.bytes as i32;
-        off &= !(place.align as i32 - 1);
-        slot_offsets[i] = off;
+        *off -= place.bytes as i32;
+        *off &= !(place.align as i32 - 1);
+        slot_offsets[i] = *off;
+    };
+    let mut spill_offsets = if near_spills.is_empty() { vec![] } else { vec![0; alloc.spill_slots as usize] };
+    let put_near = |off: &mut i32, slot_offsets: &mut Vec<i32>, spill_offsets: &mut Vec<i32>| {
+        near_slots.iter().for_each(|&i| put(off, i, slot_offsets));
+        *off &= !7;
+        for &k in &near_spills {
+            *off -= 8;
+            spill_offsets[k as usize] = *off;
+        }
+    };
+    if pointer {
+        put_near(&mut off, &mut slot_offsets, &mut spill_offsets);
+    }
+    for i in ryvex_codegen::stack_protector::slot_order(&prepared.func, &lowered.slot_values, false) {
+        if !near_slots.contains(&i) {
+            put(&mut off, i, &mut slot_offsets);
+        }
     }
     off &= !7;
     // The spills of 32 bytes at a multiple of 16 (their first slot is even),
@@ -297,10 +328,17 @@ fn compile_function_unwind(
         off &= !15;
     }
     let spill_base = off;
-    off -= 8 * alloc.spill_slots as i32;
-    // A function that moves rsp keeps its outgoing arguments at rsp, the
-    // memory of its `alloca`s above them: 16 bytes of them at a time.
-    let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
+    if spill_offsets.is_empty() {
+        off -= 8 * alloc.spill_slots as i32;
+    } else {
+        for k in (0..alloc.spill_slots).filter(|k| near_spills.binary_search(k).is_err()) {
+            off -= 8;
+            spill_offsets[k as usize] = off;
+        }
+    }
+    if !pointer {
+        put_near(&mut off, &mut slot_offsets, &mut spill_offsets);
+    }
     let size = ((-off) as u32 + outgoing).next_multiple_of(16);
     let pushed = if pointer { 0 } else { saved.iter().filter(|&&r| r < XMM0).count() as u32 };
     let leaf = !lowered.code.blocks.iter().flat_map(|b| &b.insts).any(Inst::needs_frame);
@@ -310,8 +348,19 @@ fn compile_function_unwind(
     let adjust =
         without_pointer(size, pushed, (off < top).then_some(off), leaf, !windows && ryvex_codegen::red_zone::allowed());
     let bias = adjust as i32 + 8 * pushed as i32 - 8;
-    let frame =
-        Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing, pointer, bias, adjust, fixed: None };
+    let frame = Frame {
+        slot_offsets,
+        slot_places,
+        spill_base,
+        spill_offsets,
+        saved,
+        size,
+        outgoing,
+        pointer,
+        bias,
+        adjust,
+        fixed: None,
+    };
 
     let placement = Placement::of(&mut lowered.code.blocks);
     let (mut asm, mut map, ()) = assemble(&lowered.code.blocks, &placement, &frame, |asm| {
@@ -497,7 +546,7 @@ impl Placement {
             layout::cold_blocks(
                 n,
                 |b| blocks[b].succs.clone(),
-                |b| matches!(blocks[b].insts.last(), Some(Inst::Ud2)),
+                |b| matches!(blocks[b].insts.last(), Some(Inst::Ud2 | Inst::End)),
                 |b| seldom[b] || blocks[b].insts.iter().any(|i| i.fails() || matches!(i, Inst::Landing)),
             )
         } else {
@@ -958,6 +1007,67 @@ b0:
         });
         assert_eq!(compiled.code[..4], [0x48, 0x83, 0xec, 0x48], "{:x?}", compiled.code);
         assert!(!u.cfi.is_empty());
+    }
+
+    /// The atomic operations are the instructions themselves: no call, no
+    /// frame, and a sum nobody reads is an addition in memory.
+    #[test]
+    fn atomic_operations_are_in_place() {
+        let code = |call: &str, ret: &str| {
+            let text = format!(
+                "fn @f(ptr, i64, i64) -> i64 {{\nb0:\n  v0:ptr = param 0\n  v1:i64 = param 1\n  v2:i64 = param 2\n  \
+                 v3:i64 = iconst -1\n  {call}\n  ret {ret}\n}}"
+            );
+            let f = ryvex_ir::parse::function(&text).unwrap();
+            let (c, u) =
+                compile_function_unwind(&f, &|_| false, &lower::Callees::default(), &|_| {}, Os::Linux).unwrap();
+            assert!(c.relocs.is_empty() && u.cfi.is_empty(), "{call}: {c:x?}");
+            c.code
+        };
+        let has = |code: &[u8], bytes: &[u8]| {
+            assert!(code.windows(bytes.len()).any(|w| w == bytes), "{bytes:x?} in {code:x?}");
+        };
+        // lock add dword [rdi], -1; xchg [rdi], rsi; mov [rdi], si; mfence.
+        has(&code("v4:i64 = call @__ryvex_atomic_add_4(v0, v3)", "v1"), &[0xf0, 0x83, 0x07, 0xff]);
+        has(&code("call @__ryvex_atomic_store_8(v0, v1)", "v2"), &[0x48, 0x87]);
+        has(&code("call @__ryvex_atomic_put_2(v0, v1)", "v2"), &[0x66, 0x89, 0x37]);
+        has(&code("call @__ryvex_atomic_fence()", "v1"), &[0x0f, 0xae, 0xf0]);
+        // lock xadd [rdi], al: the bits above the byte are cleared after.
+        let add = code("v4:i64 = call @__ryvex_atomic_add_1(v0, v1)", "v4");
+        has(&add, &[0xf0, 0x0f, 0xc0]);
+        has(&add, &[0x0f, 0xb6]);
+        has(&code("v4:i64 = call @__ryvex_atomic_cas_4(v0, v1, v2)", "v4"), &[0xf0, 0x0f, 0xb1]);
+        // Nothing for an order the processor keeps by itself.
+        assert_eq!(code("call @__ryvex_atomic_order()", "v1"), [0x48, 0x89, 0xf0, 0xc3]);
+    }
+
+    /// In a frame wider than an offset of one byte reaches, the slots read
+    /// and written the most are where it does, whatever their order.
+    #[test]
+    fn the_slots_used_the_most_are_near() {
+        // Four arrays of 200 bytes, given to a call; between them, a number
+        // stored and read many times.
+        for hot in 1..=4 {
+            let mut text = String::from("fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n");
+            for n in 1..=4 {
+                text += &format!("  v{n}:ptr = slot {}, 8\n", if n == hot { 8 } else { 200 });
+            }
+            text += "  call @fill(v1, v2, v3, v4)\n";
+            for n in 0..12 {
+                text += &format!("  v{}:i64 = load v{hot}\n  store v0, v{hot}\n", 5 + n);
+            }
+            text += "  ret v16\n}";
+            let f = ryvex_ir::parse::function(&text).unwrap();
+            let (c, _) =
+                compile_function_unwind(&f, &|_| false, &lower::Callees::default(), &|_| {}, Os::Linux).unwrap();
+            // mov r, [rsp + n], of one byte (0x44) and never of four (0x84);
+            // from rbx at most, the register with no REX.R.
+            let of = |modrm: u8| {
+                let moved = |w: &&[u8]| w[0] & 0xf8 == 0x48 && matches!(w[1], 0x89 | 0x8b);
+                c.code.windows(4).filter(moved).filter(|w| w[2] & 0xc7 == modrm && w[3] == 0x24).count()
+            };
+            assert_eq!((of(0x84), of(0x44) + of(0x04) >= 24), (0, true), "{hot}: {:x?}", c.code);
+        }
     }
 
     /// A sum whose overflow a branch asks for: `add` and a jump on its flag,

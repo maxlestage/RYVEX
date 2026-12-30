@@ -1322,3 +1322,21 @@ b4:
     assert_eq!(said(&left(15)).first(), Some(&Err(few)));
     assert!(matches!(said(&left(300)).first(), Some(Ok(_))));
 }
+
+/// A copy of 64 bytes, written with vectors, does not keep the loops beside
+/// it from being vectorized: the vectorizer leaves the functions that have
+/// vectors, and comes first.
+#[test]
+fn a_wide_copy_beside_a_loop() {
+    let text = elements("i32", 2, "v28:i32 = add v24, v27").replace(
+        "  v9:i8 = icmp sgt",
+        "  v40:i64 = iconst 64\n  v41:ptr = call @memcpy(v0, v1, v40)\n  v9:i8 = icmp sgt",
+    );
+    let mut m = parsed(&text);
+    let layout = DataLayout::from(ByteOrder::Little).with_vectors(Vectors::Sse2).with_any_address(true);
+    ryvex_opt::optimize_for(&mut m, ryvex_opt::Level::O2, layout);
+    verify::module(&m).unwrap();
+    let f = &m.functions[0];
+    let text = f.to_string();
+    assert!(!text.contains("call") && text.contains(":i8x16 = load v1+48") && text.contains("vadd"), "{text}");
+}

@@ -18,10 +18,10 @@
 //! ```text
 //! rounds 4
 //! module-rounds 6
-//! passes constload simplify_cfg copies memops sroa mem2reg sccp simplify_cfg unroll
-//! passes fold gvn licm bounds fold narrow dce thread_jumps speculate simplify_cfg
-//! passes rotate inline globaldce
-//! finally ranges vectorize lsr addresses counts sink
+//! passes constload simplify_cfg copies memops sroa mem2reg sccp simplify_cfg
+//! passes switches equals unroll fold gvn licm promote bounds fold narrow dce
+//! passes thread_jumps speculate simplify_cfg rotate inline globaldce
+//! finally unreachable slots tails landings ranges vectorize wide lsr addresses counts sink
 //! ```
 //!
 //! In the text, `#` starts a comment, `passes` lines add to the sequence (the
@@ -39,9 +39,9 @@
 //! ```text
 //! rounds 4
 //! module-rounds 6
-//! passes constload simplify_cfg copies memops sroa mem2reg sccp simplify_cfg unroll
-//! passes fold gvn licm bounds fold narrow dce thread_jumps speculate simplify_cfg
-//! passes rotate inline globaldce
+//! passes constload simplify_cfg copies memops sroa mem2reg sccp simplify_cfg
+//! passes switches equals unroll fold gvn licm promote bounds fold narrow dce
+//! passes thread_jumps speculate simplify_cfg rotate inline globaldce
 //!
 //! function @kernel
 //! rounds 6
@@ -373,8 +373,9 @@ mod tests {
         assert_eq!((o2.rounds, o2.module_rounds), (4, 6));
         assert_eq!(o2.passes.first(), Some(&"constload"));
         assert_eq!(&o2.passes[o2.passes.len() - 2..], ["inline", "globaldce"]);
-        assert_eq!(o2.finally, ["ranges", "vectorize", "lsr", "addresses", "counts", "sink"]);
-        assert!(o2.to_string().ends_with("\nfinally ranges vectorize lsr addresses counts sink\n"), "{o2}");
+        let last = "unreachable slots tails landings ranges vectorize wide lsr addresses counts sink";
+        assert_eq!(o2.finally.join(" "), last);
+        assert!(o2.to_string().ends_with(&format!("\nfinally {last}\n")), "{o2}");
         assert_eq!(Pipeline::level(Level::O1).module_rounds, 1);
         assert!(Pipeline::level(Level::O1).finally.is_empty());
     }

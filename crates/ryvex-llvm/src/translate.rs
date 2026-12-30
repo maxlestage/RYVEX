@@ -1024,6 +1024,8 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     let fixed = cx.fixed.take().into_iter().filter(|(_, fixed)| *fixed).map(|(s, _)| s);
     let defined = ryvex_codegen::weak::defined(&out);
     out.fixed = fixed.filter(|s| !defined.contains(s.as_str())).collect();
+    let nounwind = m.functions.iter().filter(|f| !f.name.starts_with("llvm.") && f.has_attr(m, "nounwind"));
+    out.nounwind = nounwind.map(|f| symbol(&f.name)).collect();
     Ok(Translated { module: out, variadic, naked, debug: cx.debug.map(|d| d.into_inner()), wasm: interface })
 }
 
@@ -2883,7 +2885,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 Term::Switch(v, list, self.block_of(default)?)
             }
-            llvm::Term::Unreachable => Term::Trap,
+            llvm::Term::Unreachable => Term::Unreachable,
             // The call ended its block when it was one that may unwind: an
             // intrinsic was not.
             llvm::Term::Invoke(next, _) => {
@@ -3091,7 +3093,13 @@ impl<'a, 'm> Fx<'a, 'm> {
                         }
                     },
                 };
-                let size = self.lay().size(ty)? * n;
+                let mut size = self.lay().size(ty)? * n;
+                // clang 21 copies a structure of halves by its registers,
+                // whole ones (`va_arg` on x86-64 at -O0): 16 bytes into an
+                // object of 14.
+                if size % 8 != 0 && size > 8 && self.lay().has_halves(ty)? {
+                    size = size.next_multiple_of(8);
+                }
                 let align = (*align).max(self.lay().align(ty)?);
                 if self.repeated {
                     let size = self.iconst(Type::I64, size);
@@ -3103,10 +3111,10 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let p = self.scalar_op(ptr)?;
                 self.atomic_load(ty, p, *align)?
             }
-            InstKind::Store { value, ptr, atomic: true, align, .. } => {
+            InstKind::Store { value, ptr, atomic: true, weak, align, .. } => {
                 let v = self.typed(value)?;
                 let p = self.scalar_op(ptr)?;
-                self.atomic_store(&value.ty, &v, p, *align)?;
+                self.atomic_store(&value.ty, &v, p, *align, *weak)?;
                 vec![]
             }
             InstKind::Load { ty, ptr, volatile, align, .. } => {
@@ -3340,9 +3348,9 @@ impl<'a, 'm> Fx<'a, 'm> {
             InstKind::AtomicRmw { op, ptr, value, align } => self.atomic_update(op, ptr, value, *align)?,
             InstKind::CmpXchg { ptr, cmp, new, align } => self.atomic_exchange(ptr, cmp, new, *align)?,
             // Nothing for the one thread of WebAssembly.
-            InstKind::Fence if self.cx.arch == Arch::Wasm32 => vec![],
-            InstKind::Fence => {
-                self.atomic_fence()?;
+            InstKind::Fence { .. } if self.cx.arch == Arch::Wasm32 => vec![],
+            InstKind::Fence { weak, alone } => {
+                self.atomic_fence(*weak, *alone)?;
                 vec![]
             }
             InstKind::VaArg { list, ty } => self.va_arg(list, ty)?,

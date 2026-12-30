@@ -2491,7 +2491,7 @@ impl Lower<'_> {
                 let target = self.block_index(default);
                 self.e(Inst::Jmp { target })
             }
-            Term::Trap => self.e(Inst::Ud2),
+            Term::Trap | Term::Unreachable => self.e(Inst::Ud2),
             // The call is the last of the block, its results are copied.
             Term::Invoke(to, landing) => {
                 let block = self.block_index(landing);

@@ -13,7 +13,7 @@ use rustc_middle::ty::layout::{
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
 use rustc_span::Span;
 use rustc_target::callconv::FnAbi;
-use ryvex_codegen::{Arch, CompiledFunction};
+use ryvex_codegen::Arch;
 use ryvex_ir::sha256::{Sha256, to_hex};
 use ryvex_ir::{Data, Linkage, Module, Reloc};
 
@@ -39,9 +39,8 @@ pub struct ModuleCx<'tcx> {
     /// The functions called by name, and whether no call has variable
     /// arguments ([`Module::fixed`]).
     pub fixed: std::collections::BTreeMap<String, bool>,
-    /// Machine-code helpers written directly (see `atomics`), added to the
-    /// object after compilation.
-    pub raw_functions: Vec<CompiledFunction>,
+    /// The functions called that never unwind, as their ABI says.
+    pub nounwind: std::collections::BTreeSet<String>,
     /// The symbol of each allocation already turned into data (or found to
     /// be a function or a static).
     alloc_symbols: HashMap<AllocId, String>,
@@ -75,7 +74,7 @@ impl<'tcx> ModuleCx<'tcx> {
             arch: target_arch(tcx),
             module: Module::default(),
             fixed: Default::default(),
-            raw_functions: vec![],
+            nounwind: Default::default(),
             alloc_symbols: HashMap::new(),
             defined: HashSet::new(),
             content_data: HashSet::new(),

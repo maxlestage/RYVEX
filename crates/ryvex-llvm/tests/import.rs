@@ -234,6 +234,54 @@ done:
     assert_eq!(code, 28);
 }
 
+/// `llvm.lifetime` says when the variables are in use: those of blocks that
+/// do not meet get one place in the frame, whatever keeps their address.
+#[test]
+fn variables_of_blocks_that_end_share_the_frame() {
+    let text = |end: &str| {
+        format!(
+            r#"
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(ptr)
+define i32 @fill(ptr %p, i32 %n) noinline {{
+  %q = getelementptr i32, ptr %p, i32 7
+  store i32 %n, ptr %q
+  %r = add i32 %n, 1
+  ret i32 %r
+}}
+define i32 @main() {{
+  %a = alloca [16 x i32], align 16
+  %b = alloca [12 x i32], align 4
+  call void @llvm.lifetime.start.p0(i64 64, ptr %a)
+  %x = call i32 @fill(ptr %a, i32 30)
+  %q = getelementptr i32, ptr %a, i32 7
+  %y = load i32, ptr %q
+  {end}
+  call void @llvm.lifetime.start.p0(i64 48, ptr %b)
+  %z = call i32 @fill(ptr %b, i32 %y)
+  call void @llvm.lifetime.end.p0(ptr %b)
+  %s = add i32 %x, %z
+  ret i32 %s
+}}
+"#
+        )
+    };
+    let slots = |end: &str| {
+        let text = text(end);
+        assert_eq!(run(&text).1, 62);
+        let mut m = ryvex_llvm::import(&text, Arch::X86_64).unwrap();
+        ryvex_opt::optimize(&mut m, ryvex_opt::Level::O1);
+        let f = m.function("main").unwrap();
+        let of = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|&v| match *f.inst(v) {
+            ryvex_ir::Inst::Slot { size, align } => Some((size, align)),
+            _ => None,
+        });
+        of.collect::<Vec<_>>()
+    };
+    assert_eq!(slots("call void @llvm.lifetime.end.p0(ptr %a)"), [(64, 16)]);
+    assert_eq!(slots("").len(), 2);
+}
+
 #[test]
 fn skips_debug_information() {
     let (_, code) = run(r#"
@@ -424,11 +472,11 @@ declare i32 @__gxx_personality_v0(...)
 declare i32 @llvm.eh.typeid.for.p0(ptr)
 declare void @llvm.donothing()
 
-define void @may_throw(i32 %x) {
+define weak void @may_throw(i32 %x) {
   ret void
 }
 
-define i32 @value(i32 %x) {
+define weak i32 @value(i32 %x) {
   ret i32 %x
 }
 
@@ -502,7 +550,8 @@ define i32 @main() {
     let f = opt.function("guard").unwrap();
     assert_eq!(f.catch_types(), [Some("_ZTIi".to_string()), Some("_ZTId".to_string())]);
     let printed = f.to_string();
-    assert_eq!(printed.matches("landingpad").count(), 1, "{printed}");
+    // (Each has its own, for the number that it hands on.)
+    assert_eq!(printed.matches("landingpad").count(), 2, "{printed}");
     assert_eq!(printed.matches("invoke").count(), 2, "{printed}");
     assert_eq!(run(text), (String::new(), 42));
 }
@@ -2381,12 +2430,15 @@ define i32 @f(ptr %p, i32 %x, ptr %q, i16 %h) {
   %c = atomicrmw umax ptr %q, i16 %h seq_cst, align 2
   %d = cmpxchg weak ptr %p, i32 %a, i32 %x acq_rel monotonic, align 4
   fence syncscope("singlethread") seq_cst
+  fence acquire
+  fence seq_cst
+  store atomic i32 %x, ptr %p seq_cst, align 4
   %e = extractvalue { i32, i1 } %d, 0
   ret i32 %e
 }
 "#;
     let f = imported(text).function("f").unwrap().to_string();
-    for op in ["load_4", "store_4", "add_4", "load_2", "cas_2", "cas_4", "fence"] {
+    for op in ["load_4", "put_4", "store_4", "add_4", "load_2", "cas_2", "cas_4", "fence", "order"] {
         assert!(f.contains(&format!("@__ryvex_atomic_{op}(")), "{op}: {f}");
     }
     // Those x86-64 has no instruction for are calls of libatomic.
@@ -3263,4 +3315,31 @@ define i32 @f(ptr %p) {
 ",
     );
     assert_eq!(m.fixed, ["puts"]);
+}
+
+/// clang 21 writes a structure of seven halves by two registers of four
+/// (`va_arg` on x86-64 at -O0): its object has the room.
+#[test]
+fn structures_of_halves_have_room_for_registers() {
+    let m = imported(
+        "%struct.h7 = type { [7 x half] }
+%struct.s7 = type { [7 x i16] }
+declare void @g(ptr, ptr, ptr)
+define void @f(<4 x half> %a, <4 x half> %b) {
+  %1 = alloca %struct.h7, align 2
+  %2 = alloca %struct.s7, align 2
+  %3 = alloca half, align 2
+  %4 = getelementptr { <4 x half>, <4 x half> }, ptr %1, i32 0, i32 1
+  store <4 x half> %b, ptr %4, align 2
+  call void @g(ptr %1, ptr %2, ptr %3)
+  ret void
+}
+",
+    );
+    let f = m.function("f").unwrap();
+    let slots = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|&v| match f.inst(v) {
+        ryvex_ir::Inst::Slot { size, .. } => Some(*size),
+        _ => None,
+    });
+    assert_eq!(slots.collect::<Vec<_>>(), [16, 14, 2]);
 }

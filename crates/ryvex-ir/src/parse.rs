@@ -328,14 +328,20 @@ impl Parser {
         let mut m = Module::default();
         while self.peek().is_some() {
             // A symbol that may be absent: `extern weak @f`; a function
-            // without variable arguments: `extern fixed @f`.
+            // without variable arguments: `extern fixed @f`; one no
+            // exception leaves: `extern nounwind @f`.
             if self.eat_word("extern") {
                 if self.eat_word("fixed") {
                     m.fixed.push(self.symbol()?);
+                } else if self.eat_word("nounwind") {
+                    m.nounwind.push(self.symbol()?);
                 } else if self.eat_word("weak") {
                     m.weak_refs.push(self.symbol()?);
                 } else {
-                    return self.err(format!("expected `weak` or `fixed` after `extern`, found {:?}", self.peek()));
+                    return self.err(format!(
+                        "expected `weak`, `fixed` or `nounwind` after `extern`, found {:?}",
+                        self.peek()
+                    ));
                 }
                 continue;
             }
@@ -760,6 +766,8 @@ impl Parser {
             Term::Switch(v, cases, self.block()?)
         } else if self.eat_word("trap") {
             Term::Trap
+        } else if self.eat_word("unreachable") {
+            Term::Unreachable
         } else if self.eat_word("invoke") {
             let next = self.block()?;
             self.expect(',')?;

@@ -425,6 +425,7 @@ fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32
     };
     let _cpu = ryvex_codegen::cpu::of_function(f)?;
     let f = &*ryvex_codegen::asm::barriers(f, "x86-64 Windows", true)?;
+    let f = &*ryvex_codegen::atomics::inline(f, Arch::X86_64);
     // The convention of the function: that of System V (`sysv fn`) has the
     // frame of the others, but no room for its callee above it.
     let own = Conv::Win64.of(f.conv);
@@ -489,6 +490,7 @@ fn compile_part(f: &Function, defined: &dyn Fn(&str) -> bool, parent: Option<u32
         slot_offsets: vec![],
         slot_places: vec![],
         spill_base: 0,
+        spill_offsets: vec![],
         saved,
         size: 0,
         outgoing,
@@ -652,7 +654,7 @@ impl GoingOn {
         // brings the function.
         let landings: Vec<usize> = (prepared.order.iter().enumerate())
             .filter(|&(_, &b)| {
-                let only = func.block(b).insts.len() == 1 && func.block(b).term == ryvex_ir::Term::Trap;
+                let only = func.block(b).insts.len() == 1 && func.block(b).term.stops();
                 func.landing_state(b).is_some() && !only
             })
             .map(|(bi, _)| bi)

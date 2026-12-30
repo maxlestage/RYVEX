@@ -804,7 +804,7 @@ impl Emitter<'_, '_> {
                 self.close();
             }
             Term::Switch(x, cases, default) => self.switch(b, *x, cases, *default),
-            Term::Trap => self.op(op::UNREACHABLE),
+            Term::Trap | Term::Unreachable => self.op(op::UNREACHABLE),
             Term::Invoke(..) | Term::Resume(_) => unreachable!("refused"),
         }
     }

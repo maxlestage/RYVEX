@@ -13,15 +13,19 @@
 //!   name what is called by a known address ([`direct`]), then
 //!   runs the cheap function passes: [`simplify_cfg`], [`memops`], [`sroa`], [`mem2reg`],
 //!   [`fold`], [`narrow`] (the `i64` arithmetic of which only 32 bits are
-//!   read, in 32 bits), [`dce`];
-//! - `O2` adds [`sccp`], [`unroll`], [`gvn`], [`licm`], [`bounds`] (the comparisons, bounds
+//!   read, in 32 bits), [`dce`], [`landings`] (the blocks where exceptions
+//!   arrive) and [`slots`] (the variables never in use together share their
+//!   memory);
+//! - `O2` adds [`sccp`], [`switches`] (the tests of one number put together),
+//!   [`equals`] (what a test found equal to a constant is that constant), [`unroll`], [`gvn`], [`licm`], [`bounds`] (the comparisons, bounds
 //!   checks among them, that the way into a block already decides), [`thread_jumps`] (the
 //!   branches that one of the ways into a block decides, gone through on that way), [`speculate`] (the small
 //!   branches that only choose values made `select`s, on the targets that choose without a
 //!   jump: [`ryvex_ir::Selects`] of the [`DataLayout`]), [`rotate`] last, then [`constload`],
 //!   [`inline`] and [`globaldce`] over the module, and repeats the whole until nothing
-//!   changes (or a bound on the rounds is reached); then three passes run once on each
-//!   function, the loops settled: [`vectorize`] (the loops over consecutive elements of
+//!   changes (or a bound on the rounds is reached); then these passes run once on each
+//!   function: [`slots`], [`tails`] (the ends that several blocks share written once),
+//!   [`landings`], and, the loops settled, [`vectorize`] (the loops over consecutive elements of
 //!   arrays computed on vectors of 16 bytes, on the targets that have them:
 //!   [`ryvex_ir::Vectors`] of the [`DataLayout`]), [`lsr`] (the addresses of a loop computed from its counter
 //!   become pointers that advance, weighed by what the accesses of the target
@@ -104,12 +108,14 @@ pub mod counts;
 pub mod dce;
 pub mod direct;
 mod effects;
+pub mod equals;
 mod extended;
 pub mod fold;
 pub mod globaldce;
 pub mod gvn;
 pub mod inline;
 mod labels;
+pub mod landings;
 pub mod licm;
 pub mod lsr;
 pub mod mem2reg;
@@ -125,12 +131,16 @@ pub mod sccp;
 mod siblings;
 pub mod simplify_cfg;
 pub mod sink;
+pub mod slots;
 pub mod speculate;
 pub mod split;
 pub mod sroa;
 mod ssa;
+pub mod switches;
+pub mod tails;
 pub mod thread_jumps;
 mod timing;
+pub mod unreachable;
 pub mod unroll;
 mod util;
 pub mod vectorize;
@@ -181,7 +191,14 @@ pub const FUNCTION_PASSES: &[Pass] = &[
     ("counts", counts::run),
     ("sink", sink::run),
     ("ranges", ranges::run),
+    ("landings", landings::run),
+    ("switches", switches::run),
+    ("equals", equals::run),
+    ("slots", slots::run),
+    ("tails", tails::run),
+    ("unreachable", unreachable::run),
     ("compact", compact::run),
+    ("wide", memops::run_wide),
 ];
 
 const O1_PASSES: &[Pass] = &[
@@ -192,7 +209,9 @@ const O1_PASSES: &[Pass] = &[
     ("fold", fold::run),
     ("narrow", narrow::run),
     ("dce", dce::run),
+    ("landings", landings::run),
     ("simplify_cfg", simplify_cfg::run),
+    ("slots", slots::run),
 ];
 
 const O2_PASSES: &[Pass] = &[
@@ -203,6 +222,8 @@ const O2_PASSES: &[Pass] = &[
     ("mem2reg", mem2reg::run),
     ("sccp", sccp::run),
     ("simplify_cfg", simplify_cfg::run),
+    ("switches", switches::run),
+    ("equals", equals::run),
     ("unroll", unroll::run),
     ("fold", fold::run),
     ("gvn", gvn::run),
@@ -222,8 +243,13 @@ const O2_PASSES: &[Pass] = &[
 /// [`vectorize`] and [`lsr`], which other passes would read the loops less
 /// well after.
 const O2_FINALLY: &[Pass] = &[
+    ("unreachable", unreachable::run),
+    ("slots", slots::run),
+    ("tails", tails::run),
+    ("landings", landings::run),
     ("ranges", ranges::run),
     ("vectorize", vectorize::run),
+    ("wide", memops::run_wide),
     ("lsr", lsr::run),
     ("addresses", addresses::run),
     ("counts", counts::run),
@@ -271,6 +297,11 @@ fn pass_for((name, pass): Pass, layout: DataLayout) -> Pass {
         };
         return (name, run);
     }
+    if name == "wide"
+        && (layout.small || layout.vectors == Vectors::None || !layout.any_address || !layout.wide_pointers())
+    {
+        return (name, |_| false);
+    }
     if layout.small && matches!(name, "unroll" | "rotate") {
         // They write blocks again.
         return (name, |_| false);
@@ -286,6 +317,7 @@ fn pass_for((name, pass): Pass, layout: DataLayout) -> Pass {
     }
     match (layout.order, layout.addressing, name) {
         (ByteOrder::Big, _, "gvn") => (name, gvn::run_big),
+        (ByteOrder::Big, _, "sroa") => (name, sroa::run_big),
         (_, Addressing::Offset, "lsr") => (name, lsr::run_offset),
         _ => (name, pass),
     }
@@ -310,6 +342,7 @@ fn narrow(name: &str, layout: DataLayout) -> Option<fn(&mut Function) -> bool> {
         "sccp" => narrow!(sccp::run),
         "dce" => narrow!(dce::run),
         "mem2reg" => narrow!(mem2reg::run),
+        "sroa" if order == ByteOrder::Big => narrow!(sroa::run_big),
         "sroa" => narrow!(sroa::run),
         "copies" => narrow!(copies::run),
         "gvn" if order == ByteOrder::Big => narrow!(gvn::run_ilp32_big),
@@ -326,6 +359,12 @@ fn narrow(name: &str, layout: DataLayout) -> Option<fn(&mut Function) -> bool> {
         "addresses" => |_| false,
         "counts" => narrow!(counts::run),
         "sink" => narrow!(sink::run),
+        "landings" => narrow!(landings::run),
+        "switches" => narrow!(switches::run),
+        "tails" => narrow!(tails::run),
+        "unreachable" => narrow!(unreachable::run),
+        "equals" => narrow!(equals::run),
+        "slots" => narrow!(slots::run),
         "compact" => narrow!(compact::run),
         _ => return None,
     })
@@ -370,14 +409,28 @@ fn run_passes(f: &mut Function, passes: &[Pass], rounds: usize, layout: DataLayo
 }
 
 /// As [`run_passes`]; also tells whether the function settled: the last
-/// round changed nothing, so that the passes would leave it as it is.
+/// round changed nothing, so that the passes would leave it as it is. A pass
+/// that left the function as it is now does not run on it again: it would
+/// once more.
 fn run_passes_settling(f: &mut Function, passes: &[Pass], rounds: usize, layout: DataLayout) -> (bool, bool) {
     let check = checking(f);
     let mut changed = false;
+    // How many times the function changed, and how many it had when each
+    // pass last had nothing to do.
+    let mut changes = 0;
+    let mut idle: Vec<Option<usize>> = vec![None; passes.len()];
     for _ in 0..rounds {
         let mut round = false;
-        for &p in passes {
-            round |= run_pass(f, pass_for(p, layout), check);
+        for (i, &p) in passes.iter().enumerate() {
+            if passes.iter().zip(&idle).any(|(q, &at)| q.0 == p.0 && at == Some(changes)) {
+                continue;
+            }
+            if run_pass(f, pass_for(p, layout), check) {
+                changes += 1;
+                round = true;
+            } else {
+                idle[i] = Some(changes);
+            }
         }
         if !round {
             return (changed, true);
@@ -621,7 +674,13 @@ fn settle_round<K: std::hash::Hash + Eq>(
     layout: DataLayout,
     jobs: usize,
 ) -> bool {
-    let work = |f: &mut Function| run_passes_settling(f, passes, rounds, layout);
+    // What the passes left out of the blocks goes at the end of each round:
+    // it was five times what is in them, copied and gone through each time.
+    let work = |f: &mut Function| {
+        let done = run_passes_settling(f, passes, rounds, layout);
+        run_pass(f, ("compact", compact::run), checking(f));
+        done
+    };
     let mut changed = false;
     if jobs <= 1 || !names_unique(functions) {
         // One after the other: a function sees what the one before it, of
@@ -684,9 +743,14 @@ fn run_module_pass(m: &mut Module, name: &'static str, pass: impl Fn(&mut Module
 
 /// What the module says of its constants: [`constload`], the arguments that
 /// are some ([`arguments`]), the calls of the addresses that are known
-/// ([`direct`]), then the functions that never return ([`never`]).
+/// ([`direct`]), the functions that never return ([`never`]), then those
+/// no exception leaves ([`landings::settle`]).
 fn known(m: &mut Module, layout: DataLayout) -> bool {
-    constload::run_for(m, layout.order) | arguments::run(m) | direct::run(m, layout) | never::run(m)
+    constload::run_for(m, layout.order)
+        | arguments::run(m)
+        | direct::run(m, layout)
+        | never::run(m)
+        | landings::settle(m)
 }
 
 /// The context of the alias analysis for the function passes on a module
@@ -756,7 +820,7 @@ fn optimize_module(m: &mut Module, level: Level, layout: DataLayout, jobs: usize
             // round does not run the passes again on a function no module
             // pass has changed since (most of them, in a large module).
             let mut settled: HashMap<String, Function> = HashMap::new();
-            for _ in 0..MODULE_ROUNDS {
+            for round in 0..MODULE_ROUNDS {
                 let mut changed = run_module_pass(m, "constload", constload, check);
                 let name = |f: &Function| f.name.clone();
                 let context = module_context(m);
@@ -773,7 +837,10 @@ fn optimize_module(m: &mut Module, level: Level, layout: DataLayout, jobs: usize
                         jobs,
                     )
                 });
-                changed |= run_module_pass(m, "inline", |m| inline::run_for(m, layout.small), check);
+                // (Nothing would clean up what the last round put in.)
+                if round + 1 < MODULE_ROUNDS {
+                    changed |= run_module_pass(m, "inline", |m| inline::run_for(m, layout.small), check);
+                }
                 changed |= run_module_pass(m, "globaldce", globaldce::run, check);
                 if !changed {
                     break;
@@ -800,7 +867,7 @@ pub fn optimize_with<S: AsRef<str>>(m: &mut Module, passes: &[S], layout: impl I
 /// the byte order) given: each stretch of function passes on each function
 /// until nothing changes, at most `rounds` times, each module pass where it
 /// stands, the whole again until nothing changes, at most `module_rounds`
-/// times; then the passes of the end (`finally`) run once on each function,
+/// times (of several, the last one inlines nothing); then the passes of the end (`finally`) run once on each function,
 /// and every function is compacted. [`Pipeline::level`] gives what
 /// [`optimize_for`] runs at a level, and the same module comes out.
 pub fn optimize_pipeline(m: &mut Module, pipeline: &Pipeline, layout: impl Into<DataLayout>) {
@@ -899,10 +966,12 @@ fn run_plan(
     // As at `O2`: the functions a stretch left settled, as they were then,
     // which it would leave as they are.
     let mut settled: HashMap<(usize, String), Function> = HashMap::new();
-    for _ in 0..pipeline.module_rounds {
+    for round in 0..pipeline.module_rounds {
         let mut changed = false;
         for (i, step) in steps.iter().enumerate() {
             match step {
+                // As at `O2`: nothing would clean up what it puts in.
+                Step::Module("inline") if round > 0 && round + 1 == pipeline.module_rounds => {}
                 Step::Module(name) => {
                     let pass = |m: &mut Module| match *name {
                         "constload" => known(m, layout),

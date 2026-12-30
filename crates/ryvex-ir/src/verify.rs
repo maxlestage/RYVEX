@@ -810,7 +810,7 @@ impl Checker<'_> {
                     return self.err(format!("{b} resumes with a value that is not a ptr"));
                 }
             }
-            Term::Jump(_) | Term::Trap | Term::Invoke(..) => {}
+            Term::Jump(_) | Term::Trap | Term::Unreachable | Term::Invoke(..) => {}
         }
         Ok(())
     }

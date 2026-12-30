@@ -57,7 +57,7 @@ impl FnGen<'_> {
                 self.read_atomic(at, tmp, loc)?;
                 Ok(RV::Mem(tmp))
             }
-            AtomicOp::Store | AtomicOp::Swap => {
+            AtomicOp::Store | AtomicOp::Put | AtomicOp::Swap => {
                 let new = self.complex_bytes(&args[0], of)?;
                 let at = self.complex_place(object, loc)?;
                 let old = self.exchange(at, new, *op == AtomicOp::Swap, loc)?;

@@ -35,6 +35,7 @@ pub mod apart;
 pub mod archive;
 pub mod arm;
 pub mod asm;
+pub mod atomics;
 pub mod bits;
 pub mod blend;
 pub mod branch_protection;

@@ -104,7 +104,10 @@ fn operands<'a>(k: &'a InstKind, f: &mut dyn FnMut(&'a Operand)) {
         InstKind::CmpXchg { ptr, cmp, new, .. } => [ptr, cmp, new].into_iter().for_each(|x| f(&x.value)),
         InstKind::VaArg { list, .. } => f(&list.value),
         InstKind::CatchPad { args, .. } => args.iter().for_each(|x| f(&x.value)),
-        InstKind::Fence | InstKind::LandingPad { .. } | InstKind::CleanupPad { .. } | InstKind::Unsupported(_) => {}
+        InstKind::Fence { .. }
+        | InstKind::LandingPad { .. }
+        | InstKind::CleanupPad { .. }
+        | InstKind::Unsupported(_) => {}
     }
 }
 
@@ -373,7 +376,7 @@ impl<'m> Labels<'m> {
                 Some(&o) => Set::from([Atom::Object(self.root(o))]),
                 None => Set::new(),
             },
-            InstKind::Icmp { .. } | InstKind::Fcmp { .. } | InstKind::Fence => Set::new(),
+            InstKind::Icmp { .. } | InstKind::Fcmp { .. } | InstKind::Fence { .. } => Set::new(),
             InstKind::Load { ptr, .. } => {
                 let at = self.operand(f, &ptr.value);
                 self.held(&at)
@@ -616,7 +619,7 @@ impl<'m> Labels<'m> {
             | InstKind::InsertValue { .. }
             | InstKind::ExtractValue { .. }
             | InstKind::ShuffleVector { .. }
-            | InstKind::Fence => Ok(()),
+            | InstKind::Fence { .. } => Ok(()),
             InstKind::Select { cond, .. } => not(label(&cond.value), COMPUTES),
             InstKind::ExtractElement { index, .. } | InstKind::InsertElement { index, .. } => {
                 not(label(&index.value), COMPUTES)

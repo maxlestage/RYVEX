@@ -271,6 +271,11 @@ impl Parser {
             return err(loc, format!("{name} takes {} arguments, given {}", operands + orders, args.len()));
         }
         let orders = args.split_off(operands);
+        // Relaxed, consume, acquire, release or both: not the order of the
+        // whole program, nor one that only the run knows.
+        let weak = self.unit.atomic_orders
+            && orders.first().and_then(|o| consteval::int(o, &self.types)).is_some_and(|o| (0..5).contains(&o));
+        let store = if weak { AtomicOp::Put } else { AtomicOp::Store };
         let mut args = args.into_iter();
         let mut arg = || args.next().expect("counted");
         if base.ends_with("lock_free") {
@@ -278,7 +283,12 @@ impl Parser {
             return self.lock_free(name, arg(), ty, loc).map(Some);
         }
         if base.ends_with("fence") {
-            let fence = mk(ExprKind::Atomic(AtomicOp::Fence, None, vec![]), Type::Void, loc);
+            let op = match base {
+                "signal_fence" => AtomicOp::Signal,
+                _ if weak => AtomicOp::Order,
+                _ => AtomicOp::Fence,
+            };
+            let fence = mk(ExprKind::Atomic(op, None, vec![]), Type::Void, loc);
             return self.after_orders(name, orders, fence).map(Some);
         }
         if base == "test_and_set" || base == "clear" {
@@ -292,7 +302,7 @@ impl Parser {
             let object = self.deref(self.cast(p, &to), loc)?;
             let e = if base == "clear" {
                 let zero = Expr::int(0, byte, loc);
-                mk(ExprKind::Atomic(AtomicOp::Store, Some(bx(object)), vec![zero]), Type::Void, loc)
+                mk(ExprKind::Atomic(store, Some(bx(object)), vec![zero]), Type::Void, loc)
             } else {
                 let one = Expr::int(1, byte.clone(), loc);
                 self.cast(mk(ExprKind::Atomic(AtomicOp::Swap, Some(bx(object)), vec![one]), byte, loc), &BOOL)
@@ -328,7 +338,7 @@ impl Parser {
                 let value = atomic(AtomicOp::Load, vec![], ty.clone());
                 if generic { assign(self.plain_object(name, arg(), &ty)?, value) } else { value }
             }
-            ("store" | "store_n" | "init", _) => atomic(AtomicOp::Store, vec![operand(arg())?], Type::Void),
+            ("store" | "store_n" | "init", _) => atomic(store, vec![operand(arg())?], Type::Void),
             ("exchange" | "exchange_n", _) => {
                 let value = atomic(AtomicOp::Swap, vec![operand(arg())?], ty.clone());
                 if generic { assign(self.plain_object(name, arg(), &ty)?, value) } else { value }
@@ -386,7 +396,8 @@ impl Parser {
             (_, Some((op, old))) => self.fetch(op, object.clone(), arg(), false, old, loc)?,
             ("lock_release", _) => {
                 let zero = self.cast(Expr::int(0, INT, loc), &ty);
-                atomic(AtomicOp::Store, vec![zero], Type::Void)
+                let op = if self.unit.atomic_orders { AtomicOp::Put } else { AtomicOp::Store };
+                atomic(op, vec![zero], Type::Void)
             }
             ("lock_test_and_set" | "swap", _) => atomic(AtomicOp::Swap, vec![operand()?], ty.clone()),
             _ => {

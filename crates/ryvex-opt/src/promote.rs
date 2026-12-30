@@ -25,7 +25,7 @@ use crate::alias::{Access, Analysis, Root};
 use crate::licm::{in_slot, inner_blocks, may_stop, preheader, runs_first, split};
 use crate::util::phi_count;
 use ryvex_ir::analysis::{Cfg, DomTree, Loop, loops};
-use ryvex_ir::{Block, Function, Inst, Term, Type, TypeTag, Value};
+use ryvex_ir::{Block, Function, Inst, Life, Term, Type, TypeTag, Value, life_mark};
 
 /// The accesses of memory of a loop, at most: each pair of them is compared.
 const MAX_ACCESSES: usize = 128;
@@ -119,8 +119,13 @@ fn candidates(f: &Function, cfg: &Cfg, dom: &DomTree, all: &[Loop], l: &Loop, an
     let inner = inner_blocks(f, all, l);
     let mut accesses: Vec<(Value, Access)> = vec![];
     let mut places: Vec<Place> = vec![];
+    // Whether what is in a slot ends in the loop: another slot may take its
+    // memory after it, which a store through an address of any origin would
+    // then write.
+    let mut ends = false;
     for &b in &l.blocks {
         for (i, &v) in f.block(b).insts.iter().enumerate() {
+            ends |= life_mark(f.inst(v)).is_some_and(|(_, what)| what != Life::Starts);
             let (addr, o, ty, store) = match *f.inst(v) {
                 Inst::Load(a, o) => (a, o, f.value_type(v), false),
                 Inst::Store(x, a, o) => (a, o, f.value_type(x), true),
@@ -156,6 +161,7 @@ fn candidates(f: &Function, cfg: &Cfg, dom: &DomTree, all: &[Loop], l: &Loop, an
     }
     places.retain(|p| {
         p.addr.is_some()
+            && !(ends && matches!(p.at.0, Root::Value(r) if !matches!(f.inst(r), Inst::Slot { .. })))
             && p.store.is_some()
             && (!p.read || p.readable)
             && accesses.iter().all(|(v, other)| {

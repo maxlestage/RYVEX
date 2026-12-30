@@ -11,11 +11,13 @@
 //!   accesses of words, a larger one is the call of the C function, made as
 //!   often as it is written.
 //! - An atomic operation is a call of the functions the backend adds to the
-//!   object ([`ryvex_codegen::threads`]), sequentially consistent whatever
-//!   order the instruction asks for (`monotonic`, `acquire`...), and a loop
-//!   of compare-and-exchange for the operations they do not have. `fence` is
-//!   `__ryvex_atomic_fence`, for one thread (`syncscope("singlethread")`)
-//!   too.
+//!   object ([`ryvex_codegen::threads`]) or makes in place
+//!   ([`ryvex_codegen::atomics`]), sequentially consistent whatever order
+//!   the instruction asks for (`monotonic`, `acquire`...) but for the stores
+//!   and the fences of a weaker one, and a loop of compare-and-exchange for
+//!   the operations they do not have. `fence` is `__ryvex_atomic_fence` or
+//!   `__ryvex_atomic_order`; for one thread (`syncscope("singlethread")`) it
+//!   is an empty statement of assembly, which no access crosses.
 //!
 //! - An `i128` has [`ryvex_codegen::threads::CAS_16`] on AArch64, and on
 //!   x86-64 in a function for processors with `cmpxchg16b` (`-mcx16`): a
@@ -167,7 +169,7 @@ impl Fx<'_, '_> {
     }
 
     fn atomic_call(&mut self, op: &str, size: u64, args: Vec<Value>) -> Value {
-        let ret = (op != "store").then_some(Type::I64);
+        let ret = (!matches!(op, "store" | "put")).then_some(Type::I64);
         self.push(Inst::Call(format!("__ryvex_atomic_{op}_{size}"), args, false), ret)
     }
 
@@ -192,14 +194,15 @@ impl Fx<'_, '_> {
         }
     }
 
-    pub fn atomic_store(&mut self, ty: &Ty, v: &[Value], p: Value, align: u64) -> Result<(), Error> {
+    pub fn atomic_store(&mut self, ty: &Ty, v: &[Value], p: Value, align: u64, weak: bool) -> Result<(), Error> {
         if self.alone() {
             return self.store_value(ty, v.to_vec(), p);
         }
         match self.atomic_way(ty, align)? {
             Way::Word(_, size) => {
                 let bits = self.atomic_bits(v[0], size);
-                self.atomic_call("store", size, vec![p, bits]);
+                let put = weak && ryvex_codegen::atomics::in_place(self.cx.arch);
+                self.atomic_call(if put { "put" } else { "store" }, size, vec![p, bits]);
             }
             way @ Way::Pair => {
                 self.atomic_loop(way, ty, p, |_, _| Ok(v.to_vec()))?;
@@ -448,11 +451,18 @@ impl Fx<'_, '_> {
         out
     }
 
-    pub fn atomic_fence(&mut self) -> Result<(), Error> {
+    /// `weak`: not of the order of the whole program; `alone`: for this thread
+    /// alone, whose accesses stay in the order they are written in.
+    pub fn atomic_fence(&mut self, weak: bool, alone: bool) -> Result<(), Error> {
         if threads::atomic_bytes(self.cx.target) == 0 {
             return err("`fence` is not supported on this target");
         }
-        self.push(Inst::Call("__ryvex_atomic_fence".into(), vec![], false), None);
+        let fence = match weak && ryvex_codegen::atomics::in_place(self.cx.arch) {
+            _ if alone => Inst::Asm(Box::new(ryvex_ir::Asm::barrier())),
+            true => Inst::Call("__ryvex_atomic_order".into(), vec![], false),
+            false => Inst::Call("__ryvex_atomic_fence".into(), vec![], false),
+        };
+        self.push(fence, None);
         Ok(())
     }
 }

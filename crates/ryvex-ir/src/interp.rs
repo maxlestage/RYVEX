@@ -632,6 +632,7 @@ impl<'m> Interpreter<'m> {
                     cases.iter().find(|c| c.0 == x).map_or(*default, |c| c.1)
                 }
                 Term::Trap => return fail(format!("@{}: trap in {block}", f.name)),
+                Term::Unreachable => return fail(format!("@{}: trap in {block}, which nothing reaches", f.name)),
                 // The call returned: no call of the interpreter unwinds.
                 Term::Invoke(next, _) => *next,
                 Term::Resume(_) => {

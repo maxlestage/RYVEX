@@ -14,9 +14,17 @@
 //! smaller than the slot (an `i32` in 8 bytes) is one field too. The new slots
 //! sit where the old one was, so they are zeroed when it was: a field never
 //! written reads zero, as the bytes of the old slot did.
+//!
+//! Where accesses do overlap, the larger ones are cut ([`cut`]): a structure
+//! written field by field and copied as words, two halves passed as one
+//! number, an address read as an integer. A load of 8 bytes over two fields
+//! of 4 becomes two loads whose values are put together, a store of 8 bytes
+//! there two stores of its halves; the slot is then split as above, and
+//! [`crate::fold`] finds the fields in the numbers made of them.
 
-use crate::util::remove_marked;
-use ryvex_ir::{BinOp, CastOp, DebugValue, Function, Inst, Type, Value};
+use crate::util::{pointer_bits, remove_marked};
+use ryvex_ir::{BinOp, CastOp, DebugValue, Function, Inst, Type, Value, Wrap, is_life_mark};
+use std::collections::HashMap;
 
 /// Folds `add p, k` (with `k` an integer constant) into the offsets of the
 /// loads and stores whose address it is. Returns whether something changed.
@@ -318,10 +326,228 @@ fn split_fills(f: &mut Function) -> bool {
     true
 }
 
-/// Runs the pass. Returns whether the function changed.
+/// The integer of so many bytes.
+fn integer(bytes: i32) -> Option<Type> {
+    Some(match bytes {
+        1 => Type::I8,
+        2 => Type::I16,
+        4 => Type::I32,
+        8 => Type::I64,
+        _ => return None,
+    })
+}
+
+/// The pieces of a slot that no access is partly in: a field each, where the
+/// accesses are of one type, an integer where they are not. `None` when an
+/// access that would be cut cannot be: a vector, or in more than
+/// [`MOST_PIECES`].
+fn pieces(accesses: &[(i32, Type)]) -> Option<Vec<(i32, Type)>> {
+    let end = |&(o, t): &(i32, Type)| o + t.bytes() as i32;
+    let mut sorted = accesses.to_vec();
+    sorted.sort_by_key(|x| x.0);
+    let mut out: Vec<(i32, Type)> = vec![];
+    let mut rest = &sorted[..];
+    while let Some(first) = rest.first() {
+        // Those that overlap, from one to the next.
+        let mut to = end(first);
+        let n = rest
+            .iter()
+            .position(|x| {
+                x.0 >= to || {
+                    to = to.max(end(x));
+                    false
+                }
+            })
+            .unwrap_or(rest.len());
+        let (these, others) = rest.split_at(n);
+        rest = others;
+        let mut at: Vec<i32> = these.iter().flat_map(|x| [x.0, end(x)]).collect();
+        at.sort_unstable();
+        at.dedup();
+        for part in at.windows(2) {
+            let (mut from, to) = (part[0], part[1]);
+            let mut whole = these.iter().filter(|x| x.0 == from && end(x) == to).map(|x| x.1);
+            if let Some(t) = whole.next() {
+                let alike = whole.all(|u| one_field(t, u));
+                out.push((from, if alike { t } else { integer(to - from)? }));
+                continue;
+            }
+            // Bytes that only larger accesses are of: the largest integers
+            // that lie there as they do in memory.
+            while from < to {
+                let fits = |n: &i32| *n <= to - from && from % n == 0;
+                let n = [8, 4, 2, 1].into_iter().find(fits).expect("a byte fits");
+                out.push((from, integer(n)?));
+                from += n;
+            }
+        }
+        // (An address of 32 bits is not as many bytes as its type says.)
+        let small = pointer_bits() < 64;
+        for x in these {
+            let within: Vec<&(i32, Type)> = out.iter().filter(|p| x.0 <= p.0 && end(p) <= end(x)).collect();
+            let same = matches!(within[..], [p] if one_field(p.1, x.1));
+            if !same && (x.1.is_vector() || within.len() > MOST_PIECES || small && x.1 == Type::Ptr) {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The most pieces an access is cut in.
+const MOST_PIECES: usize = 4;
+
+/// Cuts the accesses that overlap others in the slots that are only read and
+/// written, at the bounds of these ([`pieces`]). `big`: the first piece in
+/// memory is the high part of the number. Returns whether something changed.
+fn cut(f: &mut Function, big: bool) -> bool {
+    let slots: Vec<(Value, u32)> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|&v| match *f.inst(v) {
+            Inst::Slot { size, .. } => Some((v, size)),
+            _ => None,
+        })
+        .collect();
+    if slots.is_empty() {
+        return false;
+    }
+    let uses = Uses::new(f, &slots.iter().map(|s| s.0).collect::<Vec<_>>());
+    // The accesses to cut, with the pieces of their slot.
+    let mut plans: Vec<Vec<(i32, Type)>> = vec![];
+    let mut plan_of: HashMap<Value, usize> = HashMap::new();
+    for (slot, size) in slots {
+        let (users, in_term) = uses.of(slot);
+        if in_term || fields(f, slot, size, users, in_term).is_some() {
+            continue;
+        }
+        let access = |&v: &Value| {
+            let (a, o, t) = match *f.inst(v) {
+                Inst::Load(a, o) => (a, o, f.ty(v)?),
+                Inst::Store(x, a, o) if x != slot => (a, o, f.ty(x)?),
+                _ => return None,
+            };
+            (a == slot && o >= 0 && o as i64 + t.bytes() as i64 <= size as i64).then_some((o, t))
+        };
+        let Some(accesses) = users.iter().map(access).collect::<Option<Vec<_>>>() else { continue };
+        let Some(pieces) = pieces(&accesses) else { continue };
+        for (&v, x) in users.iter().zip(&accesses) {
+            if !pieces.iter().any(|p| p.0 == x.0 && one_field(p.1, x.1)) {
+                plan_of.insert(v, plans.len());
+            }
+        }
+        plans.push(pieces);
+    }
+    if plan_of.is_empty() {
+        return false;
+    }
+    for b in f.block_ids() {
+        if !f.block(b).insts.iter().any(|v| plan_of.contains_key(v)) {
+            continue;
+        }
+        for v in std::mem::take(&mut f.block_mut(b).insts) {
+            if let Some(&k) = plan_of.get(&v) {
+                let new = cut_one(f, v, &plans[k], big);
+                f.block_mut(b).insts.extend(new);
+            }
+            if !matches!(f.inst(v), Inst::Nop) {
+                f.block_mut(b).insts.push(v);
+            }
+        }
+    }
+    true
+}
+
+/// Makes the access `v` one of each of the `pieces` of the slot that it
+/// covers. Returns the instructions that go before `v`, which becomes the
+/// value loaded, or nothing for a store.
+fn cut_one(f: &mut Function, v: Value, pieces: &[(i32, Type)], big: bool) -> Vec<Value> {
+    let (slot, off, stored) = match *f.inst(v) {
+        Inst::Load(a, o) => (a, o, None),
+        Inst::Store(x, a, o) => (a, o, Some(x)),
+        _ => unreachable!("an access"),
+    };
+    let ty = f.value_type(stored.unwrap_or(v));
+    let bytes = ty.bytes() as i32;
+    let number = integer(bytes).expect("an access that is cut is no vector");
+    let mine: Vec<(i32, Type)> = pieces.iter().filter(|p| off <= p.0 && p.0 < off + bytes).copied().collect();
+    // How far up in the number a piece lies.
+    let up = |o: i32, t: Type| {
+        let below = if big { off + bytes - o - t.bytes() as i32 } else { o - off };
+        below as u64 * 8
+    };
+    let (align, site) = (f.insts[v.index()].align, f.insts[v.index()].site);
+    let mut out = vec![];
+    let mut push = |f: &mut Function, inst: Inst, ty: Option<Type>| {
+        let new = f.add_inst(inst, ty);
+        f.insts[new.index()].site = site;
+        out.push(new);
+        new
+    };
+    let cast = |x: Value| Inst::Cast(CastOp::Bitcast, x);
+    if let Some(x) = stored {
+        let whole = if ty == number { x } else { push(f, cast(x), Some(number)) };
+        for (o, t) in mine {
+            let part = integer(t.bytes() as i32).expect("a piece is no vector");
+            let mut y = whole;
+            if up(o, t) > 0 {
+                let k = push(f, Inst::Iconst(up(o, t)), Some(number));
+                y = push(f, Inst::Bin(BinOp::LShr, y, k, Wrap::NONE), Some(number));
+            }
+            if part != number {
+                y = push(f, Inst::Cast(CastOp::Trunc, y), Some(part));
+            }
+            if t != part {
+                y = push(f, cast(y), Some(t));
+            }
+            let store = push(f, Inst::Store(y, slot, o), None);
+            f.insts[store.index()].align = align;
+        }
+        *f.inst_mut(v) = Inst::Nop;
+        return out;
+    }
+    let mut whole: Option<Value> = None;
+    for (o, t) in mine {
+        let part = integer(t.bytes() as i32).expect("a piece is no vector");
+        let mut y = push(f, Inst::Load(slot, o), Some(t));
+        f.insts[y.index()].align = align;
+        if t != part {
+            y = push(f, cast(y), Some(part));
+        }
+        if part != number {
+            y = push(f, Inst::Cast(CastOp::Zext, y), Some(number));
+        }
+        if up(o, t) > 0 {
+            let k = push(f, Inst::Iconst(up(o, t)), Some(number));
+            y = push(f, Inst::Bin(BinOp::Shl, y, k, Wrap::NONE), Some(number));
+        }
+        whole = Some(match whole {
+            Some(x) => push(f, Inst::Bin(BinOp::Or, x, y, Wrap::NONE), Some(number)),
+            None => y,
+        });
+    }
+    let whole = whole.expect("a piece at least");
+    let (inst, data) = (if ty == number { Inst::Copy(whole) } else { cast(whole) }, &mut f.insts[v.index()]);
+    (data.inst, data.align, data.tag) = (inst, 0, ryvex_ir::TypeTag::NONE);
+    out
+}
+
+/// Runs the pass, for a little-endian target. Returns whether the function
+/// changed.
 pub fn run(f: &mut Function) -> bool {
+    run_for(f, false)
+}
+
+/// [`run`], for a big-endian target.
+pub fn run_big(f: &mut Function) -> bool {
+    run_for(f, true)
+}
+
+fn run_for(f: &mut Function, big: bool) -> bool {
     let mut changed = fold_addresses(f);
     changed |= split_fills(f);
+    changed |= cut(f, big);
     let slots: Vec<(usize, usize, Value, u32, u32)> = f
         .blocks
         .iter()
@@ -342,6 +568,8 @@ pub fn run(f: &mut Function) -> bool {
     let mut marks: std::collections::HashMap<Value, Vec<Value>> = std::collections::HashMap::new();
     for &v in f.blocks.iter().flat_map(|b| &b.insts) {
         if let Inst::Debug(_, DebugValue::Addr(a)) = f.inst(v) {
+            // (Those of where it is in use as well: [`crate::slots`] reads
+            // the accesses of the fields.)
             marks.entry(*a).or_default().push(v);
         }
     }
@@ -381,7 +609,7 @@ pub fn run(f: &mut Function) -> bool {
         let first = fields.iter().position(|&(o, _)| o == 0).map(|k| new[k]);
         for &m in marks.get(&slot).into_iter().flatten() {
             if let Inst::Debug(var, _) = *f.inst(m) {
-                let what = first.map_or(DebugValue::Declared, DebugValue::Addr);
+                let what = first.filter(|_| !is_life_mark(f.inst(m))).map_or(DebugValue::Declared, DebugValue::Addr);
                 f.insts[m.index()].inst = Inst::Debug(var, what);
             }
         }

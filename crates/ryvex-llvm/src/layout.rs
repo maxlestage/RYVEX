@@ -175,6 +175,23 @@ impl<'m> Layout<'m> {
         Err(Error::new(0, "named types that refer to each other"))
     }
 
+    /// Whether the type is a float of 16 bits, or holds one.
+    pub fn has_halves(&self, ty: &Ty) -> Result<bool, Error> {
+        Ok(match self.resolve(ty)? {
+            Ty::Half | Ty::BFloat => true,
+            Ty::Array(_, e) | Ty::Vector(_, e) => self.has_halves(e)?,
+            Ty::Struct(fields, _) => {
+                for f in fields {
+                    if self.has_halves(f)? {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
+            _ => false,
+        })
+    }
+
     pub fn align(&self, ty: &Ty) -> Result<u64, Error> {
         Ok(match self.resolve(ty)? {
             Ty::Int(b) => match b {

@@ -459,7 +459,6 @@ pub fn is_free(machine: Machine, asm: &Asm) -> bool {
     let apart =
         |o: &AsmOperand| class(o).is_none_or(|c| matches!(c, (true, AsmClass::Int) | (false, AsmClass::Vector)));
     let one = !asm.template.trim().contains(['\n', ';']);
-    let stack = |line: &str| ["call", "push", "pop", "enter", "leave"].iter().any(|n| line.trim().starts_with(n));
     let any = |p: &AsmPlace| matches!(p, AsmPlace::Class(AsmClass::Int | AsmClass::Vector));
     let t = &asm.template;
     let some = |line: &str| {
@@ -487,12 +486,26 @@ pub fn is_free(machine: Machine, asm: &Asm) -> bool {
         && !asm.is_empty()
         && (one || asm.operands.iter().all(apart))
         && !special
-        && !t.split(['\n', ';']).any(stack)
+        && !moves_stack(t)
         && asm.operands.iter().all(|o| match o {
             AsmOperand::Out { place, early, .. } => !early && any(place),
             AsmOperand::In { place, .. } => matches!(place, AsmPlace::Constant(_)) || any(place),
             AsmOperand::Tied { .. } | AsmOperand::Mem { .. } => true,
         })
+}
+
+/// Whether a line of the text moves the address of the stack.
+fn moves_stack(text: &str) -> bool {
+    let stack = |line: &str| ["call", "push", "pop", "enter", "leave"].iter().any(|n| line.trim().starts_with(n));
+    text.split(['\n', ';']).any(stack)
+}
+
+/// Whether a function whose statements are all so needs no more frame than
+/// without them: RYVEX wrote it for an operation of the program
+/// ([`Asm::anywhere`]), and it calls nothing. What a program writes itself
+/// may use the stack in ways its text does not show.
+pub fn keeps_leaf(asm: &Asm) -> bool {
+    asm.anywhere && !moves_stack(&asm.template)
 }
 
 /// Refuses the first statement of a function that [`prepare`] does.

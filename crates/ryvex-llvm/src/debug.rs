@@ -144,7 +144,7 @@ impl DebugInfo {
         if let Some(&n) = self.numbers.get(&(body, what.clone())) {
             return Some(n);
         }
-        let n = u32::try_from(numbered.len()).ok().filter(|&n| n < DEBUG_CALL_MARK)?;
+        let n = u32::try_from(numbered.len()).ok().filter(|&n| n < ryvex_ir::DEBUG_VARS)?;
         numbered.push(what.clone());
         self.numbers.insert((body, what), n);
         Some(n)

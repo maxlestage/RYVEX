@@ -383,7 +383,7 @@ fn read_some(s: &mut TcpStream) -> u8 {
 fn read_request(s: &mut TcpStream) -> bool {
     match read_some(s) {
         ASK => {
-            let _ = s.write_all(b"RYVXDIST\x18\x00\x05\x00\x02\x00\x00\x00\x00\x00");
+            let _ = s.write_all(b"RYVXDIST\x19\x00\x05\x00\x02\x00\x00\x00\x00\x00");
             false
         }
         kind => {
@@ -445,18 +445,18 @@ fn failing_workers_leave_their_functions_to_the_build() {
     });
     let garbage = fake_worker(|mut s| {
         if read_request(&mut s) {
-            let _ = s.write_all(b"RYVXDIST\x18\x00\x02\x00\x64\x00\x00\x00not what was asked");
+            let _ = s.write_all(b"RYVXDIST\x19\x00\x02\x00\x64\x00\x00\x00not what was asked");
         }
     });
     let huge = fake_worker(|mut s| {
         if read_request(&mut s) {
-            let _ = s.write_all(b"RYVXDIST\x18\x00\x02\x00\xff\xff\xff\xff");
+            let _ = s.write_all(b"RYVXDIST\x19\x00\x02\x00\xff\xff\xff\xff");
         }
     });
     // This one fails at the question: it gets no function to compile.
     let other_version = fake_worker(|mut s| {
         read_some(&mut s);
-        let _ = s.write_all(b"RYVXDIST\x19\x00\x02\x00\x00\x00\x00\x00");
+        let _ = s.write_all(b"RYVXDIST\x1a\x00\x02\x00\x00\x00\x00\x00");
     });
     let dying = dying_worker(good.address.clone());
     for arch in ["x86_64", "aarch64"] {
@@ -498,7 +498,7 @@ fn failing_workers_leave_their_functions_to_the_build() {
                 (&hangs_up, "closed"),
                 (&garbage, "cut short"),
                 (&huge, "over the limit"),
-                (&other_version, "protocol version 25"),
+                (&other_version, "protocol version 26"),
                 (&dying, "cut short"),
             ] {
                 let line =
@@ -1049,15 +1049,15 @@ fn units_of_c_do_without_workers_that_fail() {
     // Free, and then nothing; an object that is not that of the unit.
     let promises = fake_worker(|mut s| {
         if read_some(&mut s) == 10 {
-            let _ = s.write_all(b"RYVXDIST\x18\x00\x0b\x00\x01\x00\x00\x00\x01");
+            let _ = s.write_all(b"RYVXDIST\x19\x00\x0b\x00\x01\x00\x00\x00\x01");
         }
     });
     let lies = fake_worker(|mut s| {
         let _ = if read_some(&mut s) == 10 {
-            s.write_all(b"RYVXDIST\x18\x00\x0b\x00\x01\x00\x00\x00\x01")
+            s.write_all(b"RYVXDIST\x19\x00\x0b\x00\x01\x00\x00\x00\x01")
         } else {
             let answer = [&[1u8][..], &[b'0'; 64], &[1, 7, 0]].concat();
-            s.write_all(&[&b"RYVXDIST\x18\x00\x0d\x00\x44\x00\x00\x00"[..], &answer].concat())
+            s.write_all(&[&b"RYVXDIST\x19\x00\x0d\x00\x44\x00\x00\x00"[..], &answer].concat())
         };
     });
     for (what, address) in
@@ -1078,7 +1078,7 @@ fn units_of_c_do_without_workers_that_fail() {
     // One that compiles already as much as it can.
     let busy = fake_worker(|mut s| {
         assert_eq!(read_some(&mut s), 10, "a unit for a worker that is busy");
-        let _ = s.write_all(b"RYVXDIST\x18\x00\x0b\x00\x01\x00\x00\x00\x00");
+        let _ = s.write_all(b"RYVXDIST\x19\x00\x0b\x00\x01\x00\x00\x00\x00");
     });
     let (ok, said) = cc(d, Some(&busy), true, &["-O2", "-c", "f.c", "-o", "there.o"]);
     assert!(ok && said.contains("no worker is free"), "{said}");

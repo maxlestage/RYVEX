@@ -272,6 +272,18 @@ impl Parser {
             .unwrap_or(0)
     }
 
+    /// Whether the rest of the instruction, on the line of the token before,
+    /// has this word, or this string.
+    fn on_line(&self, word: &str) -> bool {
+        let Some(line) = self.pos.checked_sub(1).and_then(|p| self.toks.get(p)).map(|t| t.line) else { return false };
+        let mut rest = self.toks[self.pos..].iter().take_while(|t| t.line == line);
+        rest.any(|t| match &t.tok {
+            Tok::Ident(w) => w == word,
+            Tok::Str(s) => s.as_slice() == word.as_bytes(),
+            _ => false,
+        })
+    }
+
     /// Skips the tokens left on `line`.
     fn finish_line(&mut self, line: u32) {
         while self.toks.get(self.pos).is_some_and(|t| t.line == line) {
@@ -1552,7 +1564,8 @@ impl Parser {
                 let value = self.typed()?;
                 self.expect_punct(',')?;
                 let ptr = self.typed()?;
-                InstKind::Store { value, ptr, atomic, volatile, align: self.access_align() }
+                let weak = atomic && !self.on_line("seq_cst");
+                InstKind::Store { value, ptr, atomic, weak, volatile, align: self.access_align() }
             }
             "getelementptr" => {
                 let (nusw, nuw) = self.gep_flags()?;
@@ -1668,7 +1681,7 @@ impl Parser {
                 let new = self.typed()?;
                 InstKind::CmpXchg { ptr, cmp, new, align: self.access_align() }
             }
-            "fence" => InstKind::Fence,
+            "fence" => InstKind::Fence { weak: !self.on_line("seq_cst"), alone: self.on_line("singlethread") },
             "va_arg" => {
                 let list = self.typed()?;
                 self.expect_punct(',')?;

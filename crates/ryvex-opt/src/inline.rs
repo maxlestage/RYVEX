@@ -46,21 +46,25 @@
 //! [`ryvex_ir::StackProtect::inlined`]): a caller that gets an array by
 //! inlining is protected as clang protects it.
 //!
-//! Unwinding: the call of an `invoke` is not inlined (the calls of the body
-//! would have to unwind to its landing block). A callee with landing pads is
-//! inlined at other calls, into a caller without a personality or with the
-//! same one, which the caller then has; its `resume`s go on unwinding out of
-//! the caller, as they did out of the callee.
+//! Unwinding: a callee with landing pads is inlined into a caller without a
+//! personality or with the same one, which the caller then has; its
+//! `resume`s go on unwinding out of the caller, as they did out of the
+//! callee. At the call of an `invoke`, the calls of the body that an
+//! exception may leave unwind to its landing block ([`landings::guard`]), its
+//! landing pads stop what that one stops too, and its `resume`s jump behind
+//! that one ([`landings::open`]).
 
 use crate::fold::eval;
-use crate::util::{const_bits, insert_in_entry, rename_phi_pred, unique_succs};
+use crate::landings;
+use crate::util::{const_bits, insert_in_entry, phi_count, rename_phi_pred, unique_succs};
 use ryvex_ir::analysis::{Cfg, DomTree, loops};
 use ryvex_ir::{
-    BinOp, Block, Callee, CastOp, Conv, DEBUG_CALL_MARK, DEBUG_SCOPE_MARK, DEBUG_SCOPES, DebugValue, Function, Inline,
-    InlinedCall, Inst, Linkage, Module, Term, Type, Value, debug_var, debug_var_parts,
+    BinOp, Block, Callee, CastOp, Clause, Conv, DEBUG_CALL_MARK, DEBUG_SCOPE_MARK, DEBUG_SCOPES, DebugValue, Function,
+    Inline, InlinedCall, Inst, Life, Linkage, Module, Term, Type, Value, debug_var, debug_var_parts, is_life_mark,
+    life_mark,
 };
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A callee at most this big (instructions and terminators) is inlined
 /// everywhere.
@@ -195,6 +199,8 @@ fn run_with(m: &mut Module, always_only: bool, small: bool) -> bool {
     // change any more once its callers are looked at.
     let left = RefCell::new(HashMap::new());
 
+    let calm = if m.functions.iter().any(landings::has_invokes) { landings::calm(m) } else { HashSet::new() };
+
     let mut changed = false;
     for i in callees_first(&callees) {
         if alone[i] {
@@ -226,7 +232,7 @@ fn run_with(m: &mut Module, always_only: bool, small: bool) -> bool {
                 }
             }
             calls[j] -= 1;
-            inline_call(&mut m.functions[i], b, at, &callee, in_loop);
+            inline_call(&mut m.functions[i], b, at, &callee, in_loop, &calm);
             // (The search reads only the size of the function it is in.)
             facts[i].size = m.functions[i].size();
             match callee.inline {
@@ -265,6 +271,9 @@ struct Facts {
     asked: usize,
     /// Whether it has inline assembly.
     asm: bool,
+    /// Whether it goes on unwinding with an exception whose selector is not
+    /// known ([`landings::knows_selector`]).
+    unselected: bool,
     /// [`decides`].
     decides: u64,
     /// [`accesses`], where it takes at most [`LOCAL`] and has no loop.
@@ -285,6 +294,7 @@ impl Facts {
             asked: if f.inline == Inline::Hint { takes(f) } else { usize::MAX },
             stack_args: f.stack_args().is_some_and(|n| n > 0 || !ryvex_ir::analysis::only_an_address(f)),
             asm: f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::Asm(a) if !a.is_hint())),
+            unselected: f.blocks.iter().any(|b| matches!(b.term, Term::Resume(x) if !landings::knows_selector(f, x))),
             // The small ones are inlined without a look at it.
             decides: if (SMALL + 1..=DECIDED).contains(&size) && f.inline != Inline::Never { decides(f) } else { 0 },
             accesses: if size <= DECIDED && f.inline != Inline::Never && takes(f) <= LOCAL && !loops_back(f) {
@@ -680,6 +690,7 @@ fn find_site(
     // What [`stays_local`] says of the slots looked at.
     let kept: RefCell<HashMap<Value, bool>> = RefCell::default();
     let users: OnceCell<Users> = OnceCell::new();
+    let rare: OnceCell<Vec<bool>> = OnceCell::new();
     // The callee of the call `v` of block `b`, if it is to be inlined
     // there, wherever the block is.
     let wanted = |b: Block, v: Value| -> Option<usize> {
@@ -700,7 +711,7 @@ fn find_site(
         {
             return None;
         }
-        if f.invoke_call(b) == Some(v)
+        if (f.invoke_call(b) == Some(v) && !passes(f, b, facts[j].unselected))
             || (facts[j].uses_unwind && f.personality.is_some() && f.personality != g.personality)
         {
             return None;
@@ -754,10 +765,20 @@ fn find_site(
         };
         // A call that never returns is made once at most: the code of its
         // callee stays apart, unless it is no more than the call.
-        let ends = f.block(b).term == Term::Trap && f.block(b).insts.last() == Some(&v);
+        let ends = match f.block(b).term {
+            Term::Trap | Term::Unreachable => f.block(b).insts.last() == Some(&v),
+            Term::Invoke(next, _) => {
+                f.invoke_call(b) == Some(v) && f.block(next).term.stops() && f.block(next).insts.is_empty()
+            }
+            _ => false,
+        };
         let wanted = !always_only
             && if ends {
                 facts[j].cost <= LEAST + g.params.len()
+            } else if once && whole <= CALLER_LIMIT {
+                true
+            } else if rare.get_or_init(|| rare_blocks(f))[b.index()] {
+                whole <= CALLER_LIMIT && (facts[j].cost <= LEAST + g.params.len() || !small && local())
             } else if small {
                 whole <= CALLER_LIMIT && (once || facts[j].cost <= LEAST + g.params.len())
             } else if whole <= CALLER_LIMIT {
@@ -804,6 +825,45 @@ fn find_site(
         }
     }
     None
+}
+
+/// The blocks that run once at most: no way from them comes back to them, or
+/// returns from the function. They write an error and stop the program, or
+/// free what is left while an exception goes through: their calls stay.
+fn rare_blocks(f: &Function) -> Vec<bool> {
+    let cfg = Cfg::new(f);
+    let mut rare = vec![true; f.blocks.len()];
+    let mut left: Vec<Block> = vec![];
+    for &b in &cfg.rpo {
+        let back = cfg.succs[b.index()].iter().any(|s| cfg.order[s.index()] <= cfg.order[b.index()]);
+        if back || matches!(f.block(b).term, Term::Ret(_)) {
+            rare[b.index()] = false;
+            left.push(b);
+        }
+    }
+    while let Some(b) = left.pop() {
+        for &p in &cfg.preds[b.index()] {
+            if std::mem::replace(&mut rare[p.index()], false) {
+                left.push(p);
+            }
+        }
+    }
+    rare
+}
+
+/// Whether the body of a callee may take the place of the call that the
+/// block `b` ends with ([`Term::Invoke`]): not where the state of the caller
+/// says what stops an exception, nor where the landing block reads which
+/// clause did and the callee does not know it (`unselected`).
+fn passes(f: &Function, b: Block, unselected: bool) -> bool {
+    let Term::Invoke(_, landing) = f.block(b).term else { return true };
+    let reads = |v: &Value| matches!(f.inst(*v), Inst::Result(..));
+    let states = match f.block(landing).insts.first().map(|&v| f.inst(v)) {
+        Some(Inst::LandingPad { clauses, .. }) => clauses.iter().any(|c| matches!(c, Clause::State(_))),
+        _ => true,
+    };
+    let selected = f.block(landing).insts.get(1).is_some_and(reads);
+    f.funclets.is_none() && f.funclet.is_none() && !states && !(unselected && selected)
 }
 
 /// The type of vector a slot is read or written with whole, if any.
@@ -887,8 +947,26 @@ fn debug_scope(caller: &mut Function, b: Block, at: usize, callee: &Function) ->
 }
 
 /// Inlines the call at `caller.block(b).insts[at]`.
-fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in_loop: bool) {
+fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in_loop: bool, calm: &HashSet<String>) {
     let call = caller.block(b).insts[at];
+    // Where the call returns and unwinds, when it is that of an `invoke`,
+    // and the landing block that the `resume`s of the callee go behind.
+    let mut invoked = match caller.block(b).term {
+        Term::Invoke(next, landing) if caller.invoke_call(b) == Some(call) => Some((next, landing)),
+        _ => None,
+    };
+    let mut behind = None;
+    if let Some((_, landing)) = &mut invoked
+        && callee.blocks.iter().any(|b| matches!(b.term, Term::Resume(_)))
+    {
+        behind = Some(*landing);
+        *landing = landings::open(caller, *landing);
+    }
+    let stops = invoked.map(|(_, landing)| match caller.inst(caller.block(landing).insts[0]) {
+        Inst::LandingPad { cleanup, clauses } => (*cleanup, clauses.clone()),
+        _ => unreachable!("a landing block starts with its landing pad"),
+    });
+    let mut resumes: Vec<(Block, Value)> = vec![];
     let args = called(caller.inst(call)).expect("a call").1.to_vec();
     if callee.uses_unwind() && callee.personality.is_some() {
         caller.personality = callee.personality.clone();
@@ -911,7 +989,10 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
     caller.block_mut(b).insts.pop();
     let term = std::mem::replace(&mut caller.block_mut(b).term, Term::Trap);
     caller.block_mut(cont).insts = tail;
-    caller.block_mut(cont).term = term;
+    caller.block_mut(cont).term = match invoked {
+        Some((next, _)) => Term::Jump(next),
+        None => term,
+    };
     caller.block_mut(cont).site = std::mem::take(&mut caller.block_mut(b).site);
     for s in unique_succs(caller, cont) {
         rename_phi_pred(caller, s, b, cont);
@@ -940,6 +1021,7 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
         for &v in callee.blocks.iter().flat_map(|b| &b.insts) {
             if let Inst::Debug(var, _) = *callee.inst(v)
                 && debug_var_parts(var).1 != DEBUG_CALL_MARK
+                && !is_life_mark(callee.inst(v))
                 && !callee_vars.contains(&renumber(var))
             {
                 callee_vars.push(renumber(var));
@@ -957,6 +1039,10 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
     }
     let map_value = |v: Value| vmap[v.index()].expect("the callee uses only values it defines");
     let mut slots: Vec<Value> = vec![];
+    // Those that are in use from the start to the end of the call, or as the
+    // marks of the callee say.
+    let mut own: Vec<Value> = vec![];
+    let mut marked: HashSet<Value> = HashSet::new();
     let mut entry_consts: Vec<Value> = vec![];
     let mut rets: Vec<(Block, Option<Value>)> = vec![];
     // The further results each returning block sets, by number.
@@ -973,6 +1059,17 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
             // The marks for a debugger: in the scope of the call, of what
             // its values became (a value the callee no longer has is not
             // known, but a constant).
+            if is_life_mark(&inst) {
+                if let Some((s, what)) = life_mark(&inst)
+                    && let Some(s) = vmap.get(s.index()).copied().flatten()
+                {
+                    marked.insert(s);
+                    let nv = map_value(v);
+                    *caller.inst_mut(nv) = what.mark(s);
+                    insts.push(nv);
+                }
+                continue;
+            }
             if let Inst::Debug(var, what) = inst {
                 if scope.is_none() {
                     continue;
@@ -1003,10 +1100,20 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
                     *p = bmap[p.index()].expect("kept");
                 }
             }
+            // An exception that the callee lets through is one the caller may
+            // stop.
+            if let (Inst::LandingPad { cleanup, clauses }, Some((also, more))) = (&mut inst, &stops)
+                && !landings::stops_all(clauses)
+            {
+                *cleanup |= also;
+                let new: Vec<Clause> = more.iter().filter(|c| !clauses.contains(c)).cloned().collect();
+                clauses.extend(new);
+            }
             inst.map_args(|a| *a = map_value(*a));
             let nv = map_value(v);
             let mut keep = true;
             if let Inst::Slot { size, align } = inst {
+                own.push(nv);
                 // Executed more than once per call of the caller: it must be
                 // filled with zeros each time, as the slot instruction did.
                 let again = in_loop || callee_loops[cb.index()];
@@ -1047,7 +1154,11 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
         let mut term = callee.block(cb).term.clone();
         term.map_arg(|a| *a = map_value(*a));
         term.map_successors(|s| *s = bmap[s.index()].expect("a reachable block goes to reachable blocks"));
-        if let Term::Ret(x) = term {
+        let on = match term {
+            Term::Resume(x) if behind.is_some() => Some(x),
+            _ => None,
+        };
+        if matches!(term, Term::Ret(_)) || on.is_some() {
             // The variables of the callee leave their scope, then the
             // call ends.
             if let Some(s) = scope {
@@ -1057,6 +1168,11 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
                 let var = debug_var(s, DEBUG_SCOPE_MARK).expect("the scopes fit");
                 insts.push(caller.add_inst(Inst::Debug(var, DebugValue::Out), None));
             }
+        }
+        if let Some(x) = on {
+            resumes.push((nb, x));
+        }
+        if let Term::Ret(x) = term {
             rets.push((nb, x));
             let mut set = vec![None; callee.extra_rets.len()];
             for (n, x) in set_extra {
@@ -1071,6 +1187,21 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
     }
     let body = bmap[callee.entry().index()].expect("the entry is reachable");
     caller.block_mut(b).term = Term::Jump(body);
+    // The slots of the callee hold nothing out of the call.
+    own.retain(|s| slots.contains(s));
+    let life = |caller: &mut Function, what: Life| -> Vec<Value> {
+        let those = own.iter().filter(|s| what == Life::Ends || !marked.contains(s));
+        those.map(|&s| caller.add_inst(what.mark(s), None)).collect()
+    };
+    if !own.is_empty() {
+        let marks = life(caller, Life::Starts);
+        let at = phi_count(caller, body);
+        caller.block_mut(body).insts.splice(at..at, marks);
+        for nb in rets.iter().map(|r| r.0).chain(resumes.iter().map(|r| r.0)) {
+            let marks = life(caller, Life::Ends);
+            caller.block_mut(nb).insts.extend(marks);
+        }
+    }
 
     // The further results: what each `result n` of the call reads, found before
     // the uses of the call are replaced (nothing when the callee never returns, as for the first result).
@@ -1123,6 +1254,28 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
         *caller.inst_mut(r) = Inst::Nop;
     }
     *caller.inst_mut(call) = Inst::Nop;
+    if let Some((_, landing)) = invoked {
+        if let Some(to) = behind {
+            landings::arrive(caller, to, landing, &resumes);
+        }
+        for nb in bmap.into_iter().flatten() {
+            landings::guard(caller, nb, landing, calm);
+        }
+        // The variables of the callee are out of scope where an exception
+        // of its calls arrives.
+        let mut marks = life(caller, Life::Ends);
+        if let Some(s) = scope {
+            let mut out: Vec<u32> = callee_vars.clone();
+            out.push(debug_var(s, DEBUG_SCOPE_MARK).expect("the scopes fit"));
+            marks.extend(out.into_iter().map(|var| caller.add_inst(Inst::Debug(var, DebugValue::Out), None)));
+        }
+        if !marks.is_empty() {
+            let insts = &caller.block(landing).insts;
+            let after = |v: &Value| !matches!(caller.inst(*v), Inst::LandingPad { .. } | Inst::Result(..));
+            let at = insts.iter().position(after).unwrap_or(insts.len());
+            caller.block_mut(landing).insts.splice(at..at, marks);
+        }
+    }
     slots.extend(entry_consts);
     if !slots.is_empty() {
         insert_in_entry(caller, &slots);

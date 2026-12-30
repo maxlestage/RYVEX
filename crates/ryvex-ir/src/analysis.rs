@@ -44,7 +44,7 @@ impl std::ops::Index<usize> for BlockLists {
 pub(crate) fn for_each_successor(term: &crate::Term, mut f: impl FnMut(Block)) {
     use crate::Term;
     match term {
-        Term::Ret(_) | Term::Trap | Term::Resume(_) => {}
+        Term::Ret(_) | Term::Trap | Term::Unreachable | Term::Resume(_) => {}
         Term::Jump(b) => f(*b),
         Term::Br(_, t, e) | Term::Invoke(t, e) => {
             f(*t);
@@ -385,9 +385,19 @@ pub fn possible_bits(f: &Function, v: Value, depth: u32) -> u64 {
             Some(k) if k < ty.bits() as u64 => p(a) << k,
             _ => all,
         },
-        // (The bits a number may have make the largest it may be.)
-        Inst::Bin(BinOp::Add, a, b, _) => up_to(p(a).checked_add(p(b))),
-        Inst::Bin(BinOp::Mul, a, b, _) => up_to(p(a).checked_mul(p(b))),
+        // (The bits a number may have make the largest it may be; the low
+        // ones that both sides have clear stay so.)
+        Inst::Bin(BinOp::Add, a, b, _) => {
+            let (a, b) = (p(a), p(b));
+            up_to(a.checked_add(b)) & u64::MAX.checked_shl((a | b).trailing_zeros()).unwrap_or(0)
+        }
+        Inst::Bin(BinOp::Mul, a, b, _) => {
+            let (a, b) = (p(a), p(b));
+            up_to(a.checked_mul(b)) & u64::MAX.checked_shl(a.trailing_zeros() + b.trailing_zeros()).unwrap_or(0)
+        }
+        // An address is a multiple of the alignment.
+        Inst::Slot { align, .. } => !(u64::from(align.max(1)) - 1),
+        Inst::Cast(CastOp::Bitcast, x) if f.ty(x).is_some_and(|t| t.is_int()) => p(x),
         Inst::Bin(BinOp::UMulH, a, b, _) => {
             let most = ((u128::from(p(a)) * u128::from(p(b))) >> 64) as u64;
             u64::MAX.checked_shr(most.leading_zeros()).unwrap_or(0)

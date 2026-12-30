@@ -70,7 +70,8 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             return true;
         }
         match name {
-            "abort" | "abort_immediate" | "breakpoint" | "unreachable" => self.trap(),
+            "abort" | "abort_immediate" | "breakpoint" => self.trap(),
+            "unreachable" => self.unreachable(),
             "caller_location" => {
                 let v = self.caller_location_value(source_info);
                 result(self, v);

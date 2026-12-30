@@ -156,6 +156,7 @@ fn compile_function_unwind(
     let aligned = ryvex_codegen::cpu::current().has(ryvex_codegen::cpu::Features::ALIGNED);
     let f = &*if aligned { ryvex_codegen::unaligned::expand(f, UNALIGNED) } else { std::borrow::Cow::Borrowed(f) };
     let f = &*ryvex_codegen::asm::barriers(f, "AArch64", true)?;
+    let f = &*ryvex_codegen::atomics::inline(f, Arch::Aarch64);
     ryvex_codegen::results::refuse(f, "AArch64", |types, _| lower::result_regs(types).is_some())?;
     ryvex_codegen::prepare::refuse_stack_args(f, "AArch64 (Linux and macOS)", 0)?;
     let f = &*ryvex_codegen::prepare::split_wide(f, "AArch64")?;
@@ -179,7 +180,6 @@ fn compile_function_unwind(
                 i,
                 Inst::CallSym { .. }
                     | Inst::CallReg { .. }
-                    | Inst::Asm(_)
                     | Inst::AddrArgs { .. }
                     | Inst::SetJmp
                     | Inst::LongJmp
@@ -188,7 +188,7 @@ fn compile_function_unwind(
                     | Inst::StackAlloc { .. }
                     | Inst::ReadSp { .. }
                     | Inst::WriteSp { .. }
-            )
+            ) || matches!(i, Inst::Asm(a) if !a.calm)
         });
     let alloc = regalloc::allocate(&Regs { own_slots: f.calls_returns_twice(), leaf }, &mut lowered.code);
     results::compared(&mut lowered.code.blocks);
@@ -399,7 +399,7 @@ impl Placement {
             layout::cold_blocks(
                 n,
                 |b| blocks[b].succs.clone(),
-                |b| matches!(blocks[b].insts.last(), Some(Inst::Brk | Inst::FastFail { .. })),
+                |b| matches!(blocks[b].insts.last(), Some(Inst::Brk | Inst::End | Inst::FastFail { .. })),
                 |b| seldom[b] || blocks[b].insts.iter().any(|i| i.fails() || matches!(i, Inst::Landing)),
             )
         } else {

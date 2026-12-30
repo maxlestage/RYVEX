@@ -507,6 +507,12 @@ pub enum Inst {
         a: Reg,
         bit: u8,
     },
+    /// The same of the bit whose number is in a register.
+    BtReg {
+        s: Size,
+        a: Reg,
+        bit: Reg,
+    },
     Imul {
         s: Size,
         dst: Reg,
@@ -837,6 +843,9 @@ pub enum Inst {
         to: Option<Box<Sibling>>,
     },
     Ud2,
+    /// After a call that never returns: no code. (Windows, which looks for
+    /// the function an address of return is in, wants an instruction there.)
+    End,
     /// The start of a landing block: no code. The unwinder comes here with
     /// the exception in rax and the selector in rdx.
     Landing,
@@ -1155,7 +1164,7 @@ pub enum Inst {
         imm: u8,
         wide: bool,
     },
-    /// `movdqu`: 16 bytes from memory, or to it.
+    /// `movups` (a byte shorter than `movdqu`, which does the same): 16 bytes from memory, or to it.
     LoadV {
         dst: Reg,
         base: Reg,
@@ -1244,6 +1253,8 @@ pub struct Inline {
     /// (see [`ryvex_asm::statement::is_free`]); `uses` and `defs` are empty
     /// then.
     pub free: Option<Vec<(usize, Reg, Access)>>,
+    /// It needs no frame ([`ryvex_asm::statement::keeps_leaf`]).
+    pub calm: bool,
     pub clobbers: u128,
     /// It has a vector of 32 bytes.
     pub wide: bool,
@@ -1288,7 +1299,7 @@ impl Inst {
     pub fn needs_frame(&self) -> bool {
         match self {
             Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::SetJmp => true,
-            Inst::Asm(a) => a.free.is_none(),
+            Inst::Asm(a) => a.free.is_none() && !a.calm,
             _ => false,
         }
     }
@@ -1394,13 +1405,15 @@ pub fn vzeroupper(blocks: &mut [VBlock<Inst>], entry: bool) {
 
 impl MachInst for Inst {
     fn leaves(&self) -> bool {
-        matches!(self, Inst::Jmp { .. } | Inst::Jcc { .. } | Inst::TableJmp { .. } | Inst::Ret { .. } | Inst::Ud2)
-            || matches!(self, Inst::Asm(a) if !a.labels.is_empty())
+        matches!(
+            self,
+            Inst::Jmp { .. } | Inst::Jcc { .. } | Inst::TableJmp { .. } | Inst::Ret { .. } | Inst::Ud2 | Inst::End
+        ) || matches!(self, Inst::Asm(a) if !a.labels.is_empty())
     }
 
     fn fails(&self) -> bool {
         match self {
-            Inst::Ud2 => true,
+            Inst::Ud2 | Inst::End => true,
             Inst::CallSym { sym, .. } => ryvex_codegen::regalloc::says_a_failure(sym),
             _ => false,
         }
@@ -1506,6 +1519,10 @@ impl MachInst for Inst {
                 f(b, Use)
             }
             Inst::CmpImm { a, .. } | Inst::TestImm { a, .. } | Inst::Bt { a, .. } => f(a, Use),
+            Inst::BtReg { a, bit, .. } => {
+                f(a, Use);
+                f(bit, Use)
+            }
             Inst::Shift { dst, .. } => {
                 f(&mut Reg::phys(RCX), Use);
                 f(dst, UseDef)
@@ -1612,6 +1629,7 @@ impl MachInst for Inst {
             Inst::Jmp { .. }
             | Inst::Jcc { .. }
             | Inst::Ud2
+            | Inst::End
             | Inst::UnwindTo { .. }
             | Inst::Resumed
             | Inst::Site { .. }
@@ -2543,6 +2561,9 @@ pub struct Frame {
     /// aligned beyond the 16 bytes of rbp has its address rounded.
     pub slot_places: Vec<Place>,
     pub spill_base: i32,
+    /// Where each spill slot is, when that is not one below the other from
+    /// [`Frame::spill_base`] ([`near`]).
+    pub spill_offsets: Vec<i32>,
     /// The registers saved in the frame: the general ones, then the XMM ones
     /// (which only the Windows convention wants saved).
     pub saved: Vec<u8>,
@@ -2623,10 +2644,69 @@ impl Frame {
         match at {
             FrameRef::Slot(i) => self.slot_offsets[i as usize],
             FrameRef::Spill(i) if i >= OF_CALLER => self.offset(FrameRef::InArg(i - OF_CALLER)),
-            FrameRef::Spill(i) => self.spill_base - 8 * (i as i32 + 1),
+            FrameRef::Spill(i) => match self.spill_offsets.get(i as usize) {
+                Some(&off) => off,
+                None => self.spill_base - 8 * (i as i32 + 1),
+            },
             FrameRef::InArg(i) => 16 + 8 * i as i32,
         }
     }
+}
+
+/// What of the frame the code names the most, for its size: the slots (their
+/// `places`) and the `spills` that fit in `room` bytes, to be where an
+/// offset of one byte reaches, by their numbers. The others need one of
+/// four, three bytes more for each instruction that names them.
+pub fn near(blocks: &[VBlock<Inst>], places: &[Place], spills: u32, room: u32) -> (Vec<usize>, Vec<u32>) {
+    let (mut of_slots, mut of_spills) = (vec![0u32; places.len()], vec![0u32; spills as usize]);
+    // The parts of a vector are one below the other.
+    let mut vectors = false;
+    for inst in blocks.iter().flat_map(|b| &b.insts) {
+        let at = match inst {
+            Inst::LeaFrame { at, .. } | Inst::LoadFrame { at, .. } | Inst::StoreFrame { at, .. } => *at,
+            Inst::AtFrame { at, .. } => *at,
+            Inst::LoadFrameV { at, .. } | Inst::StoreFrameV { at, .. } => {
+                vectors |= matches!(at, FrameRef::Spill(_));
+                *at
+            }
+            Inst::LoadFrameY { .. } | Inst::StoreFrameY { .. } => {
+                vectors = true;
+                continue;
+            }
+            _ => continue,
+        };
+        let uses = match at {
+            FrameRef::Slot(i) => of_slots.get_mut(i as usize),
+            FrameRef::Spill(i) => of_spills.get_mut(i as usize),
+            FrameRef::InArg(_) => None,
+        };
+        if let Some(uses) = uses {
+            *uses += 1;
+        }
+    }
+    let slots = places.iter().zip(&of_slots).enumerate().map(|(i, (p, &uses))| (uses, p.bytes.max(1), true, i));
+    let spills = of_spills.iter().enumerate().map(|(i, &uses)| (uses, 8, false, i));
+    let mut all: Vec<(u32, u32, bool, usize)> = slots.chain(spills.filter(|_| !vectors)).filter(|x| x.0 > 0).collect();
+    // The most uses for each byte first.
+    all.sort_by(|a, b| {
+        let (x, y) = (u64::from(a.0) * u64::from(b.1), u64::from(b.0) * u64::from(a.1));
+        y.cmp(&x).then((a.2, a.3).cmp(&(b.2, b.3)))
+    });
+    let mut left = room;
+    let (mut slots, mut spills) = (vec![], vec![]);
+    for (_, bytes, slot, i) in all {
+        // What aligning it may lose, too.
+        let bytes = if slot { bytes.next_multiple_of(places[i].align.max(8)) } else { bytes };
+        if bytes > left {
+            continue;
+        }
+        left -= bytes;
+        if slot { slots.push(i) } else { spills.push(i as u32) }
+    }
+    // The most aligned first, for no hole between them.
+    slots.sort_by_key(|&i| (std::cmp::Reverse(places[i].align), i));
+    spills.sort_unstable();
+    (slots, spills)
 }
 
 /// The number, among the spill slots, of the first argument the caller gave
@@ -3601,6 +3681,7 @@ impl Asm {
                 }
                 if byte { self.b(*imm as u8) } else { self.d(*imm) }
             }
+            Inst::BtReg { s, a, bit } => self.rr(None, *s == Size::Q, &[0x0f, 0xa3], *bit, *a, false),
             Inst::Bt { a, bit } => {
                 self.rr(None, true, &[0x0f, 0xba], Reg::phys(4), *a, false);
                 self.b(*bit)
@@ -4016,6 +4097,7 @@ impl Asm {
                 }
             }
             Inst::Ud2 => self.code.extend_from_slice(&[0x0f, 0x0b]),
+            Inst::End => {}
             Inst::StackAlloc { size, align, dst } => {
                 // The size rounded to 16, with room to align above the stack.
                 let stack = ryvex_codegen::overalign::stack();
@@ -4183,23 +4265,21 @@ impl Asm {
                 self.b(*imm)
             }
             Inst::LoadV { dst, base, index, off } => {
-                self.rmx(Some(0xf3), false, &[0x0f, 0x6f], xmm(*dst), *base, *index, *off, false)
+                self.rmx(None, false, &[0x0f, 0x10], xmm(*dst), *base, *index, *off, false)
             }
             Inst::StoreV { src, base, index, off } => {
-                self.rmx(Some(0xf3), false, &[0x0f, 0x7f], xmm(*src), *base, *index, *off, false)
+                self.rmx(None, false, &[0x0f, 0x11], xmm(*src), *base, *index, *off, false)
             }
             // The two slots `k` and `k + 1` of a spill: from the lower one.
             Inst::LoadFrameV { dst, at } => {
                 let (base, off) = frame.at(frame.offset(vector_at(*at)));
-                self.rm(Some(0xf3), false, &[0x0f, 0x6f], xmm(*dst), base, off, false)
+                self.rm(None, false, &[0x0f, 0x10], xmm(*dst), base, off, false)
             }
             Inst::StoreFrameV { src, at } => {
                 let (base, off) = frame.at(frame.offset(vector_at(*at)));
-                self.rm(Some(0xf3), false, &[0x0f, 0x7f], xmm(*src), base, off, false)
+                self.rm(None, false, &[0x0f, 0x11], xmm(*src), base, off, false)
             }
-            Inst::StoreArgV { src, off } => {
-                self.rm(Some(0xf3), false, &[0x0f, 0x7f], xmm(*src), Reg::phys(RSP), *off, false)
-            }
+            Inst::StoreArgV { src, off } => self.rm(None, false, &[0x0f, 0x11], xmm(*src), Reg::phys(RSP), *off, false),
             Inst::VZero { dst, wide: false } | Inst::VOnes { dst, wide: false } => {
                 let op = if matches!(inst, Inst::VZero { .. }) { 0xef } else { 0x76 };
                 self.sse(0x66, op, false, xmm(*dst), xmm(*dst))
@@ -4570,6 +4650,7 @@ mod tests {
             slot_offsets: vec![],
             slot_places: vec![],
             spill_base: 0,
+            spill_offsets: vec![],
             saved: vec![],
             size: 0,
             outgoing: 0,
@@ -4593,6 +4674,7 @@ mod tests {
             slot_offsets: vec![-64],
             slot_places: vec![],
             spill_base: 0,
+            spill_offsets: vec![],
             saved: vec![],
             size: 64,
             outgoing: 0,
@@ -4820,6 +4902,7 @@ mod tests {
             slot_offsets: vec![],
             slot_places: vec![],
             spill_base: 0,
+            spill_offsets: vec![],
             saved: vec![],
             size: 0,
             outgoing: 0,
@@ -4863,6 +4946,7 @@ mod tests {
             slot_offsets: vec![],
             slot_places: vec![],
             spill_base: 0,
+            spill_offsets: vec![],
             saved: vec![],
             size: 0,
             outgoing: 0,
@@ -4926,6 +5010,7 @@ mod tests {
             slot_offsets: vec![],
             slot_places: vec![],
             spill_base: 0,
+            spill_offsets: vec![],
             saved: vec![],
             size: 0,
             outgoing: 0,
@@ -4972,6 +5057,7 @@ mod tests {
             slot_offsets: vec![],
             slot_places: vec![],
             spill_base: 0,
+            spill_offsets: vec![],
             saved: vec![],
             size: 0,
             outgoing: 0,
@@ -5075,6 +5161,9 @@ mod tests {
         assert_eq!(test(Size::Q, RSI, i32::MIN), [0x48, 0xf7, 0xc6, 0, 0, 0, 0x80]);
         assert_eq!(test(Size::Q, R8, i32::MAX), [0x49, 0xf7, 0xc0, 0xff, 0xff, 0xff, 0x7f]);
         assert_eq!(one(Inst::Bt { a: r(RAX), bit: 40 }), [0x48, 0x0f, 0xba, 0xe0, 40]);
+        // bt rax, rcx / bt r9d, edx
+        assert_eq!(one(Inst::BtReg { s: Size::Q, a: r(RAX), bit: r(RCX) }), [0x48, 0x0f, 0xa3, 0xc8]);
+        assert_eq!(one(Inst::BtReg { s: Size::D, a: r(R9), bit: r(RDX) }), [0x41, 0x0f, 0xa3, 0xd1]);
         assert_eq!(one(Inst::Bt { a: r(R15), bit: 32 }), [0x49, 0x0f, 0xba, 0xe7, 32]);
         // imul rax, rcx, 7 / imul r11d, r9d, -1000
         assert_eq!(one(Inst::ImulImm { s: Size::Q, dst: r(RAX), src: r(RCX), imm: 7 }), [0x48, 0x6b, 0xc1, 0x07]);
@@ -5373,6 +5462,7 @@ mod tests {
                 slot_offsets: vec![],
                 slot_places: vec![],
                 spill_base: 0,
+                spill_offsets: vec![],
                 saved: vec![],
                 size: 0,
                 outgoing: 0,
@@ -5408,6 +5498,7 @@ mod tests {
             slot_offsets: vec![],
             slot_places: vec![],
             spill_base: 0,
+            spill_offsets: vec![],
             saved: vec![22],
             size: 0,
             outgoing: 0,
@@ -5539,6 +5630,7 @@ mod tests {
             slot_offsets: vec![],
             slot_places: vec![],
             spill_base: 0,
+            spill_offsets: vec![],
             saved: vec![],
             size: 0,
             outgoing: 0,
@@ -5634,6 +5726,7 @@ mod tests {
             slot_offsets: vec![],
             slot_places: vec![],
             spill_base: 0,
+            spill_offsets: vec![],
             saved: vec![],
             size: 0,
             outgoing: 0,
@@ -5776,6 +5869,7 @@ mod tests {
             slot_offsets: vec![],
             slot_places: vec![],
             spill_base: 0,
+            spill_offsets: vec![],
             saved: vec![],
             size: 0,
             outgoing: 0,

@@ -368,8 +368,9 @@ b0:
     let f = m.function("f").unwrap();
     let t = f.to_string();
     assert!(t.contains("shl v0, "), "{t}");
-    assert!(t.contains("lshr v2, "), "{t}");
-    assert!(t.contains("and v3, "), "{t}");
+    // The bits that went up come down: a mask of the parameter.
+    assert!(!t.contains("lshr"), "{t}");
+    assert!(t.contains("and v0, "), "{t}");
     // (x - 3) + 3 is x.
     assert_eq!(f.block(Block(0)).term, Term::Ret(Some(Value(4))), "{t}");
     for x in [0u64, 1, 7, 8, 100, 0xffff_ffff, 0x8000_0001] {
@@ -2700,7 +2701,9 @@ b0:
         sroa::run,
     );
     let f = main_of(&m);
-    assert_eq!(count(f, |i| matches!(i, Inst::Slot { size: 16, .. })), 2, "{f}");
+    // The one cut where the load ends; the other has its address given.
+    assert_eq!(count(f, |i| matches!(i, Inst::Slot { size: 16, .. })), 1, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Slot { size: 4, .. })), 2, "{f}");
 }
 
 #[test]
@@ -3040,6 +3043,75 @@ b0:
         // One comparison at most where the code is to be small.
         let m = apply(&text(size, tested), memops::run_for::<true, true>);
         assert_eq!(calls(main_of(&m)), usize::from(![0, 1, 2, 4, 8].contains(&size)), "{size}");
+    }
+}
+
+/// Copies and fills of 33 to 128 bytes are vectors, the last over the one
+/// before it; `memmove` reads everything first, and the call of another size
+/// stays.
+#[test]
+fn memops_writes_large_copies_with_vectors() {
+    let text = |call: &str, n: u32| {
+        format!(
+            "export fn @main() -> i64 {{
+b0:
+  v0:i64 = iconst 77
+  v1:ptr = slot 160, 8
+  v2:i64 = iconst 0x9e3779b97f4a7c15
+  v3:i64 = iconst 0
+  v4:i64 = iconst 1
+  v13:i64 = iconst 20
+  v8:i64 = iconst 8
+  jump b1
+b1:
+  v5:i64 = phi [b0: v3], [b1: v12]
+  v6:i64 = mul v5, v2
+  v7:i64 = add v6, v0
+  v9:i64 = mul v5, v8
+  v10:ptr = bitcast v9
+  v11:ptr = add v1, v10
+  store v7, v11
+  v12:i64 = add v5, v4
+  v14:i8 = icmp ult v12, v13
+  br v14, b1, b2
+b2:
+  v15:ptr = iconst 9
+  v16:ptr = add v1, v15
+  v17:i64 = iconst {n}
+  {call}
+  v19:i64 = iconst 0
+  jump b3
+b3:
+  v20:i64 = phi [b2: v19], [b3: v28]
+  v21:i64 = phi [b2: v19], [b3: v27]
+  v22:i64 = mul v20, v8
+  v23:ptr = bitcast v22
+  v24:ptr = add v1, v23
+  v25:i64 = load v24
+  v26:i64 = mul v21, v2
+  v27:i64 = add v26, v25
+  v28:i64 = add v20, v4
+  v29:i8 = icmp ult v28, v13
+  br v29, b3, b4
+b4:
+  ret v27
+}}"
+        )
+    };
+    let moves = "v18:ptr = call @memmove(v16, v1, v17)";
+    let back = "v18:ptr = call @memmove(v1, v16, v17)";
+    let fills = "v30:i32 = iconst 0x1a5\n  v18:ptr = call @memset(v16, v30, v17)";
+    for call in [moves, back, fills] {
+        for (n, pieces) in [(33, 3), (47, 3), (48, 3), (58, 4), (100, 7), (127, 8), (128, 8)] {
+            let m = apply(&text(call, n), memops::run_wide);
+            let f = main_of(&m);
+            let wide = |i: &Inst| matches!(i, Inst::Store(x, ..) if f.value_type(*x).is_vector());
+            assert_eq!((count(f, wide), count(f, |i| matches!(i, Inst::Call(..)))), (pieces, 0), "{f}");
+        }
+        for n in [0, 32, 129] {
+            let m = apply(&text(call, n), |f: &mut Function| !memops::run_wide(f));
+            assert_eq!(count(main_of(&m), |i| matches!(i, Inst::Call(..))), 1);
+        }
     }
 }
 

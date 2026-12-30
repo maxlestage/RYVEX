@@ -112,16 +112,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     /// No pass moves an access of memory across: an empty statement of
     /// inline assembly, which no code is written for.
     pub fn compiler_fence(&mut self) {
-        let empty = ryvex_ir::Asm {
-            template: String::new(),
-            intel: false,
-            volatile: true,
-            memory: true,
-            anywhere: false,
-            operands: vec![],
-            clobbers: vec![],
-        };
-        self.push(ryvex_ir::Inst::Asm(Box::new(empty)), None);
+        self.push(ryvex_ir::Inst::Asm(Box::new(ryvex_ir::Asm::barrier())), None);
     }
 
     /// Writes a value into memory, with the layout of the value, at an

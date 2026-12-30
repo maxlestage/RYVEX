@@ -492,6 +492,8 @@ enum Tested {
     Imm { s: Size, x: Value, imm: i32 },
     /// `bt x, bit`: the bit is the carry.
     Bit { x: Value, bit: u8 },
+    /// `bt x, at`: the same, of a number computed ([`Lower::bit_at`]).
+    BitAt { s: Size, x: Value, at: Value },
     /// `test [at + off], imm` ([`Lower::bits_in_memory`]).
     Mem(BitsInMemory),
 }
@@ -906,10 +908,19 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
     for &b in &p.order {
         let bits = |c: Value| p.uses[c.index()] == 1 && l.tested(ICond::Ne, c).is_some();
         let mut made: Vec<Value> = vec![];
+        // One bit of a value, whose number is not a constant: `bt`.
+        let one = |c: Value| l.bit_at(c).filter(|b| !l.reread[b.1.index()] && !l.reread[b.2.index()]).map(|b| b.0);
         for &v in &f.block(b).insts {
             match *f.inst(v) {
+                I::Icmp(ICond::Eq | ICond::Ne, a, z) if bits(a) && matches!(f.inst(z), I::Iconst(0)) => {
+                    made.push(a);
+                    made.extend(one(a));
+                }
                 I::Icmp(_, a, z) if bits(a) && matches!(f.inst(z), I::Iconst(0)) => made.push(a),
-                I::Select(c, ..) if bits(c) => made.push(c),
+                I::Select(c, ..) if bits(c) => {
+                    made.push(c);
+                    made.extend(one(c));
+                }
                 _ => {}
             }
         }
@@ -917,6 +928,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, s
             && bits(c)
         {
             made.push(c);
+            made.extend(one(c));
         }
         made.iter().for_each(|m| l.fused[m.index()] = true);
     }
@@ -2658,6 +2670,12 @@ impl Lower<'_> {
             I::Iconst(k) => Some(k & t.mask()),
             _ => None,
         };
+        if matches!(cond, ICond::Eq | ICond::Ne)
+            && let Some((shift, x, at)) = self.bit_at(a)
+            && self.fused[shift.index()]
+        {
+            return Some(Tested::BitAt { s: op_size(t), x, at });
+        }
         let (x, y) = if known(x).is_some() { (y, x) } else { (x, y) };
         // A narrow integer is zero-extended in its register: only its sign
         // wants its own size.
@@ -2672,6 +2690,28 @@ impl Lower<'_> {
             Some(k) if zero && k.is_power_of_two() => Some(Tested::Bit { x, bit: k.trailing_zeros() as u8 }),
             _ => Some(Tested::Regs { s, x, y }),
         }
+    }
+
+    /// For `a = and (shr x, at), 1` or `and x, (shl 1, at)` of 32 or 64 bits,
+    /// one bit of `x`: the shift, if nothing else reads it, `x` and `at`.
+    fn bit_at(&self, a: Value) -> Option<(Value, Value, Value)> {
+        let f = &self.p.func;
+        let I::Bin(BinOp::And, x, y, _) = *f.inst(a) else { return None };
+        if !matches!(f.ty(a), Some(Type::I32 | Type::I64)) {
+            return None;
+        }
+        let one = |v: Value| matches!(f.inst(v), I::Iconst(1));
+        [(x, y), (y, x)].into_iter().find_map(|(shift, other)| {
+            if self.p.uses[shift.index()] != 1 || shift == other {
+                return None;
+            }
+            match *f.inst(shift) {
+                I::Bin(BinOp::LShr | BinOp::AShr, x, at, _) if one(other) => Some((shift, x, at)),
+                I::Bin(BinOp::Shl, k, at, _) if one(k) => Some((shift, other, at)),
+                _ => None,
+            }
+            .filter(|b| !matches!(f.inst(b.2), I::Iconst(_)))
+        })
     }
 
     /// For an operation `v` of 32 or 64 bits, what one instruction makes of
@@ -2841,6 +2881,10 @@ impl Lower<'_> {
                 let a = self.reg(x);
                 self.e(Inst::Bt { a, bit })
             }
+            Tested::BitAt { s, x, at } => {
+                let (a, bit) = (self.reg(x), self.reg(at));
+                self.e(Inst::BtReg { s, a, bit })
+            }
             Tested::Mem(BitsInMemory { s, at, off, imm }) => {
                 let (base, index) = self.address(at);
                 self.e(Inst::TestImmMem { s, imm, base, index, off })
@@ -2860,7 +2904,7 @@ impl Lower<'_> {
         if self.fused[c.index()]
             && let Some(t) = self.tested(ICond::Ne, c)
         {
-            let cc = if matches!(t, Tested::Bit { .. }) { Cc::B } else { Cc::Ne };
+            let cc = if matches!(t, Tested::Bit { .. } | Tested::BitAt { .. }) { Cc::B } else { Cc::Ne };
             self.test(t);
             return cc;
         }
@@ -2881,8 +2925,8 @@ impl Lower<'_> {
     /// The condition that holds after [`Lower::compare`] when `cond` does.
     fn condition(&self, cond: ICond, a: Value, b: Value) -> Cc {
         match self.tested_by(cond, a, b) {
-            Some(Tested::Bit { .. }) if cond == ICond::Eq => Cc::Ae,
-            Some(Tested::Bit { .. }) => Cc::B,
+            Some(Tested::Bit { .. } | Tested::BitAt { .. }) if cond == ICond::Eq => Cc::Ae,
+            Some(Tested::Bit { .. } | Tested::BitAt { .. }) => Cc::B,
             _ => icc(cond),
         }
     }
@@ -3682,6 +3726,17 @@ impl Lower<'_> {
         self.e(Inst::TableJmp { to, table: number, targets });
     }
 
+    /// The end of the block `b`, which the program never comes to: nothing
+    /// after a call, which does not return.
+    fn end(&self, b: Block) -> Inst {
+        let f = &self.p.func;
+        let last = f.block(b).insts.iter().rev().map(|&v| f.inst(v)).find(|i| !matches!(i, I::Debug(..)));
+        match last {
+            Some(i) if i.is_call() && self.system != Conv::Win64 => Inst::End,
+            _ => Inst::Ud2,
+        }
+    }
+
     fn term(&mut self, b: Block) {
         let f = &self.p.func;
         let next = self.p.next_block(b);
@@ -3796,11 +3851,13 @@ impl Lower<'_> {
                     return self.jump_table(b, s, r, clear, &table, (!whole).then_some(default));
                 }
                 for (k, to) in cases {
+                    let bits = if s == Size::Q { k } else { k as u32 as u64 };
                     match i32::try_from(k as i64)
                         .ok()
                         .filter(|_| s == Size::Q)
                         .or((s == Size::D).then_some(k as u32 as i32))
                     {
+                        Some(_) if bits == 0 => self.e(Inst::Test { s, a: r, b: r }),
                         Some(imm) => self.e(Inst::CmpImm { s, a: r, imm }),
                         None => {
                             let tmp = self.tmp(Class::Int);
@@ -3815,10 +3872,18 @@ impl Lower<'_> {
                 self.e(Inst::Jmp { target })
             }
             Term::Trap => self.e(Inst::Ud2),
+            Term::Unreachable => {
+                let end = self.end(b);
+                self.e(end)
+            }
             // The call is the last of the block, its results are copied.
             Term::Invoke(to, landing) => {
                 let block = self.block_index(landing);
                 self.e(Inst::UnwindTo { block });
+                let next = self.p.func.block(to);
+                if next.term == Term::Unreachable && next.insts.is_empty() && self.system != Conv::Win64 {
+                    return self.e(Inst::End);
+                }
                 let target = self.block_index(to);
                 self.e(Inst::Jmp { target })
             }
@@ -3839,7 +3904,7 @@ impl Lower<'_> {
                     clobbers,
                     ymm: Ymm::Kept,
                 });
-                self.e(Inst::Ud2)
+                self.e(if self.system == Conv::Win64 { Inst::Ud2 } else { Inst::End })
             }
         }
     }

@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 pub const MAGIC: &[u8; 8] = b"RYVXDIST";
 
 /// The version of the protocol.
-pub const PROTOCOL: u16 = 24;
+pub const PROTOCOL: u16 = 25;
 
 /// The largest payload of a frame.
 pub const MAX_FRAME: usize = 256 << 20;

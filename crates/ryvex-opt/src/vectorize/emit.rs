@@ -131,7 +131,9 @@ fn marks(f: &Function, s: &Shape) -> Vec<(u32, DebugValue)> {
     let mut last: Vec<(u32, DebugValue)> = vec![];
     for &b in &s.blocks {
         for &v in &f.block(b).insts {
-            if let Inst::Debug(var, d) = *f.inst(v) {
+            if let Inst::Debug(var, d) = *f.inst(v)
+                && !ryvex_ir::is_life_mark(f.inst(v))
+            {
                 last.retain(|l| l.0 != var);
                 last.push((var, if s.always.contains(&b) { d } else { DebugValue::Unknown }));
             }

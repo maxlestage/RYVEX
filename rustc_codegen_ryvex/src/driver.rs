@@ -23,7 +23,7 @@ use rustc_structures::CrateType;
 use rustc_target::spec::{Env, RelocModel};
 use ryvex_cache::incremental::Incremental;
 use ryvex_codegen::pic::{Model, Position};
-use ryvex_codegen::{Arch, Backend, Object, Os, Target};
+use ryvex_codegen::{Arch, Backend, Os, Target};
 use ryvex_ir::{Linkage, Module, Term};
 use ryvex_remote::settings::Positioned;
 
@@ -108,6 +108,7 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
     let called = std::mem::take(&mut cx.fixed).into_iter().filter(|(_, fixed)| *fixed).map(|(s, _)| s);
     let defined = ryvex_codegen::weak::defined(&cx.module);
     cx.module.fixed = called.filter(|s| !defined.contains(s.as_str())).collect();
+    cx.module.nounwind = std::mem::take(&mut cx.nounwind).into_iter().collect();
     cx.debug_scripts();
     let debug = cx.finish_debug();
     // The work of earlier builds on the same functions, when the policy of
@@ -144,8 +145,7 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
         .first()
         .map(|c| c.name().to_string())
         .unwrap_or_else(|| format!("{}.ryvex", tcx.crate_name(rustc_span::def_id::LOCAL_CRATE)));
-    let raw = std::mem::take(&mut cx.raw_functions);
-    let object = write_module(tcx, &cx.module, debug.as_ref(), raw, &cx.assembly, &name, &earlier);
+    let object = write_module(tcx, &cx.module, debug.as_ref(), &cx.assembly, &name, &earlier);
     earlier.finish(tcx);
     let modules = vec![compiled(name, ModuleKind::Regular, object)];
 
@@ -153,7 +153,7 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
         let module = shims::allocator_module(tcx, kind);
         dump(&module);
         let name = format!("{}.allocator", tcx.crate_name(rustc_span::def_id::LOCAL_CRATE));
-        let object = write_module(tcx, &module, None, vec![], "", &name, &Earlier::Nothing);
+        let object = write_module(tcx, &module, None, "", &name, &Earlier::Nothing);
         compiled(name, ModuleKind::Allocator, object)
     });
     let modules = CompiledModules { modules, allocator_module };
@@ -289,7 +289,7 @@ fn seen(linkage: Linkage) -> u8 {
 
 /// The level of RYVEX's optimizer for `-C opt-level`: 0 → O0, 1 and the
 /// size levels → O1, 2 and 3 → O2. `RYVEX_OPT=0|1|2` overrides it.
-fn opt_level(tcx: TyCtxt<'_>) -> ryvex_opt::Level {
+pub fn opt_level(tcx: TyCtxt<'_>) -> ryvex_opt::Level {
     use rustc_session::config::OptLevel;
     use ryvex_opt::Level;
     match std::env::var("RYVEX_OPT").as_deref() {
@@ -360,7 +360,6 @@ fn write_module(
     tcx: TyCtxt<'_>,
     module: &Module,
     debug: Option<&ryvex_llvm::debug::DebugInfo>,
-    raw: Vec<ryvex_codegen::CompiledFunction>,
     assembly: &str,
     name: &str,
     earlier: &Earlier<'_>,
@@ -374,11 +373,7 @@ fn write_module(
         _ => &ryvex_ppc64::Ppc64,
     };
     // The layout is part of the keys of the code.
-    let compile = |module: &Module| {
-        let mut object: Object = backend.compile(module)?;
-        object.functions.extend(raw.iter().cloned());
-        Ok(object)
-    };
+    let compile = |module: &Module| backend.compile(module);
     let written = ryvex_codegen::layout::with(code_layout(tcx), || {
         earlier.run(|| match debug {
             Some(info) => {

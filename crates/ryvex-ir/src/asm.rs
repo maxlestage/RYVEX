@@ -131,6 +131,13 @@ pub struct Asm {
 }
 
 impl Asm {
+    /// An empty statement that may read and write any memory: the accesses
+    /// before it stay before it, those after it after.
+    pub fn barrier() -> Asm {
+        let (template, operands, clobbers) = (String::new(), vec![], vec![]);
+        Asm { template, intel: false, volatile: true, memory: true, anywhere: false, operands, clobbers }
+    }
+
     /// The types of the outputs, in order: the value of the instruction,
     /// then those its `result`s read.
     pub fn outputs(&self) -> impl Iterator<Item = Type> + '_ {

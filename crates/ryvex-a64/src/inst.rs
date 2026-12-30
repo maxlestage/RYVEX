@@ -255,6 +255,8 @@ pub struct Inline {
     /// (see [`ryvex_asm::statement::is_free`]), by their numbers; `uses` and
     /// `defs` are empty then.
     pub free: Vec<(usize, Reg, Access)>,
+    /// It needs no frame ([`ryvex_asm::statement::keeps_leaf`]).
+    pub calm: bool,
     /// It gives a value from its operands and nothing else
     /// ([`ryvex_ir::Asm::is_computation`]).
     pub computation: bool,
@@ -645,6 +647,9 @@ pub enum Inst {
         to: Option<Sibling>,
     },
     Brk,
+    /// After a call that never returns: no code. (Windows, which looks for
+    /// the function an address of return is in, wants an instruction there.)
+    End,
     /// `brk #0xF003`: `__fastfail` of Windows, with its code in x0 (see
     /// [`ryvex_codegen::windows::FASTFAIL`]). It does not return.
     FastFail {
@@ -913,7 +918,7 @@ impl Flagged for Inst {
 impl MachInst for Inst {
     fn fails(&self) -> bool {
         match self {
-            Inst::Brk | Inst::FastFail { .. } => true,
+            Inst::Brk | Inst::End | Inst::FastFail { .. } => true,
             Inst::CallSym { sym, .. } => ryvex_codegen::regalloc::says_a_failure(sym),
             _ => false,
         }
@@ -928,6 +933,7 @@ impl MachInst for Inst {
                 | Inst::Cb { .. }
                 | Inst::Ret { .. }
                 | Inst::Brk
+                | Inst::End
                 | Inst::FastFail { .. }
         ) || matches!(self, Inst::Asm(a) if !a.labels.is_empty())
     }
@@ -1086,7 +1092,7 @@ impl MachInst for Inst {
                 f(dst, Def)
             }
             Inst::TableBr { to, .. } => f(to, Use),
-            Inst::B { .. } | Inst::BCond { .. } | Inst::Brk | Inst::UnwindTo { .. } | Inst::Merged => {}
+            Inst::B { .. } | Inst::BCond { .. } | Inst::Brk | Inst::End | Inst::UnwindTo { .. } | Inst::Merged => {}
             Inst::Landing => {
                 f(&mut Reg::phys(X0), Def);
                 f(&mut Reg::phys(X1), Def)
@@ -2244,6 +2250,7 @@ impl Asm {
                 }
             },
             Inst::Brk => self.w(BRK),
+            Inst::End => {}
             Inst::FastFail { .. } => self.w(BRK | 0xf003 << 5),
             Inst::SetJmp => {
                 self.w(0xf900_003d); // str x29, [x1]

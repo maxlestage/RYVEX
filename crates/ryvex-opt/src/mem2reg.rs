@@ -6,7 +6,7 @@
 //! Vectors of one size count as one type, whatever their lanes: the accesses
 //! of the others are casts of its value.
 //! Phis are placed on the iterated dominance frontiers of the blocks that write
-//! the slot, then a walk of the dominator tree renames: each load reads the
+//! the slot, where it is read afterwards, then a walk of the dominator tree renames: each load reads the
 //! value last written on the way down. The slot instruction itself writes
 //! zero, as the interpreter fills a slot with zeros each time it is executed.
 //!
@@ -16,11 +16,12 @@
 //! that puts a variable in a promoted slot becomes the mark of its
 //! declaration (in scope, its value not known yet), each store to the slot becomes a mark of the value stored, and
 //! each phi of the slot a mark of the phi, after the phis of its block. So
-//! the variable is known by its value wherever the slot was read or not.
+//! the variable is known by its value wherever the slot was read or not, but
+//! past a place where several values meet and nothing reads what they give.
 
 use crate::util::{ConstPool, Replacements, phi_count, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree};
-use ryvex_ir::{Block, CastOp, DebugValue, Function, Inst, Type, Value};
+use ryvex_ir::{Block, CastOp, DebugValue, Function, Inst, Type, Value, is_life_mark, life_mark};
 
 /// A slot to promote.
 struct Candidate {
@@ -145,7 +146,9 @@ fn remove_write_only(f: &mut Function) -> bool {
 fn debug_vars(f: &Function) -> std::collections::HashMap<Value, Vec<u32>> {
     let mut vars: std::collections::HashMap<Value, Vec<u32>> = std::collections::HashMap::new();
     for &v in f.blocks.iter().flat_map(|b| &b.insts) {
-        if let Inst::Debug(var, DebugValue::Addr(a)) = *f.inst(v) {
+        if let Inst::Debug(var, DebugValue::Addr(a)) = *f.inst(v)
+            && !is_life_mark(f.inst(v))
+        {
             let list = vars.entry(a).or_default();
             if !list.contains(&var) {
                 list.push(var);
@@ -225,11 +228,67 @@ fn one_vector_type(f: &mut Function, cands: &[Candidate], index: &[Option<usize>
     }
 }
 
+/// Where the values of the slots are still to be read.
+struct Reads {
+    /// For each candidate, the blocks that access its slot, and whether the
+    /// first access there reads it.
+    first: Vec<Vec<(Block, bool)>>,
+    /// The candidate each block was last seen for.
+    accessed: Vec<Option<usize>>,
+    live: Vec<Option<usize>>,
+}
+
+impl Reads {
+    fn new(f: &Function, cfg: &Cfg, index: &[Option<usize>], n: usize) -> Reads {
+        let mut first: Vec<Vec<(Block, bool)>> = vec![vec![]; n];
+        for &b in &cfg.rpo {
+            for &v in &f.block(b).insts {
+                let (slot, reads) = match *f.inst(v) {
+                    Inst::Load(a, _) => (a, true),
+                    Inst::Store(_, a, _) => (a, false),
+                    Inst::Slot { .. } => (v, false),
+                    _ => continue,
+                };
+                if let Some(k) = index[slot.index()]
+                    && first[k].last().is_none_or(|e| e.0 != b)
+                {
+                    first[k].push((b, reads));
+                }
+            }
+        }
+        Reads { first, accessed: vec![None; f.blocks.len()], live: vec![None; f.blocks.len()] }
+    }
+
+    /// Finds the blocks at whose start the value of the slot of candidate `k`
+    /// is still to be read: those `live` says `k` of.
+    fn look(&mut self, cfg: &Cfg, k: usize) {
+        for e in &self.first[k] {
+            self.accessed[e.0.index()] = Some(k);
+        }
+        let mut work: Vec<Block> = self.first[k].iter().filter(|e| e.1).map(|e| e.0).collect();
+        for b in &work {
+            self.live[b.index()] = Some(k);
+        }
+        while let Some(b) = work.pop() {
+            for p in cfg.live_preds(b) {
+                if self.accessed[p.index()] != Some(k) && self.live[p.index()] != Some(k) {
+                    self.live[p.index()] = Some(k);
+                    work.push(p);
+                }
+            }
+        }
+    }
+
+    fn at_start(&self, b: Block, k: usize) -> bool {
+        self.live[b.index()] == Some(k)
+    }
+}
+
 /// Runs the pass. Returns whether the function changed.
 pub fn run(f: &mut Function) -> bool {
     let removed = remove_write_only(f);
     let cfg = Cfg::new(f);
-    let (mut cands, mut index) = candidates(f, &cfg);
+    let (cands, mut index) = candidates(f, &cfg);
     if cands.is_empty() {
         return removed;
     }
@@ -256,45 +315,43 @@ pub fn run(f: &mut Function) -> bool {
             }
         }
     }
-    // Where the phis go: the iterated dominance frontiers. A landing block
-    // has no phi (its edges are those of unwinding, which carry no copy): a
-    // slot that would need one there stays in memory.
+    // Where the phis go: the iterated dominance frontiers, where the slot is
+    // read afterwards. A landing block has no phi (its edges are those of
+    // unwinding, which carry no copy): each call that unwinds to one that
+    // needs one gets a landing block of its own first.
+    let mut reads = Reads::new(f, &cfg, &index, cands.len());
     let mut phi_blocks: Vec<Vec<Block>> = vec![vec![]; cands.len()];
-    let mut kept = vec![true; cands.len()];
+    let mut unknown: Vec<(Block, usize)> = vec![];
+    let mut shared: Vec<Block> = vec![];
+    let mut has_phi: Vec<Option<usize>> = vec![None; f.blocks.len()];
     for k in 0..cands.len() {
-        let mut has_phi = vec![false; f.blocks.len()];
         let mut work = def_blocks[k].clone();
+        if work.iter().all(|b| df[b.index()].is_empty()) {
+            continue;
+        }
+        reads.look(&cfg, k);
         while let Some(b) = work.pop() {
             for &d in &df[b.index()] {
-                if !has_phi[d.index()] {
-                    has_phi[d.index()] = true;
-                    kept[k] &= !f.is_landing(d);
-                    phi_blocks[k].push(d);
-                    work.push(d);
+                if has_phi[d.index()] == Some(k) {
+                    continue;
                 }
+                has_phi[d.index()] = Some(k);
+                match (reads.at_start(d, k), f.is_landing(d)) {
+                    (true, false) => phi_blocks[k].push(d),
+                    (true, true) if shared.contains(&d) => {}
+                    (true, true) => shared.push(d),
+                    (false, _) => unknown.push((d, k)),
+                }
+                work.push(d);
             }
         }
     }
-    if kept.contains(&false) {
-        // The candidates left, renumbered.
-        let mut renumbered = vec![None; cands.len()];
-        let mut n = 0;
-        for k in 0..cands.len() {
-            if kept[k] {
-                renumbered[k] = Some(n);
-                n += 1;
-            }
+    if !shared.is_empty() {
+        for d in shared {
+            crate::landings::apart(f, d);
         }
-        for i in index.iter_mut() {
-            *i = i.and_then(|k| renumbered[k]);
-        }
-        let mut keep = kept.iter();
-        cands.retain(|_| *keep.next().expect("one per candidate"));
-        let mut keep = kept.iter();
-        phi_blocks.retain(|_| *keep.next().expect("one per candidate"));
-        if cands.is_empty() {
-            return removed;
-        }
+        run(f);
+        return true;
     }
     // The variables of each candidate, for the marks.
     let vars = debug_vars(f);
@@ -314,6 +371,13 @@ pub fn run(f: &mut Function) -> bool {
             let phi = f.add_inst(Inst::Phi(vec![]), Some(c.ty));
             new_phis[d.index()].push((k, phi));
         }
+    }
+
+    // The variables whose value nothing reads from there on: it is not known
+    // any more.
+    let mut lost: Vec<(Block, u32)> = vec![];
+    for (d, k) in unknown {
+        lost.extend(cand_vars[k].iter().map(|&var| (d, var)));
     }
 
     // Renaming, down the dominator tree.
@@ -359,6 +423,9 @@ pub fn run(f: &mut Function) -> bool {
                     }
                 }
                 // In the slot no longer: in scope, its value not yet known.
+                Inst::Debug(..) if life_mark(f.inst(v)).is_some_and(|(a, _)| index[a.index()].is_some()) => {
+                    dead[v.index()] = true;
+                }
                 Inst::Debug(var, DebugValue::Addr(a)) if index[a.index()].is_some() => {
                     *f.inst_mut(v) = Inst::Debug(var, DebugValue::Declared);
                 }
@@ -394,6 +461,14 @@ pub fn run(f: &mut Function) -> bool {
         }
         let at = at + n;
         f.block_mut(b).insts.splice(at..at, marks);
+    }
+    for (d, var) in lost {
+        let mark = f.add_inst(Inst::Debug(var, DebugValue::Unknown), None);
+        let first = |v: Value| matches!(f.inst(v), Inst::Phi(_) | Inst::LandingPad { .. } | Inst::Result(..));
+        let insts = &f.block(d).insts;
+        // (After what a block starts with.)
+        let at = insts.iter().position(|&v| !first(v)).unwrap_or(insts.len());
+        f.block_mut(d).insts.insert(at, mark);
     }
     // The stores of variables: marks of the values they wrote.
     for (v, k, x) in stores {

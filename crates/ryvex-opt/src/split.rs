@@ -499,6 +499,7 @@ fn marks_at(f: &Function, head: &[bool], first: Block) -> Vec<(u32, DebugValue)>
         for &v in &f.block(b).insts {
             if let Inst::Debug(var, what) = *f.inst(v)
                 && debug_var_parts(var).1 != DEBUG_CALL_MARK
+                && !ryvex_ir::is_life_mark(f.inst(v))
             {
                 marked.entry(var).or_default().entry(b).or_default().push(what);
             }

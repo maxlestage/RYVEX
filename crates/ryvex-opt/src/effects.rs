@@ -36,7 +36,7 @@ fn quiet(f: &Function) -> Option<Vec<&str>> {
     let mut calls = vec![];
     for (i, &b) in cfg.rpo.iter().enumerate() {
         let block = f.block(b);
-        if matches!(block.term, Term::Trap | Term::Resume(_) | Term::Invoke(..)) {
+        if matches!(block.term, Term::Trap | Term::Unreachable | Term::Resume(_) | Term::Invoke(..)) {
             return None;
         }
         if block.term.successors().iter().any(|s| place[s.index()] <= i) {

@@ -201,7 +201,7 @@ pub fn atomics_windows(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
         }
         threads::atomic_of_name(name).map(|(op, size)| atomic_windows(name, op, size))
     };
-    threads::atomics(module).iter().filter_map(of).collect()
+    ryvex_codegen::atomics::left(module, ryvex_codegen::Arch::X86_64).iter().filter_map(of).collect()
 }
 
 /// [`threads::CAS_16`]: the address, the two halves expected and the two
@@ -479,13 +479,13 @@ fn image_call(ymm: bool, vex: bool) -> CompiledFunction {
 /// The atomic operations `module` calls ([`ryvex_codegen::threads::atomics`]),
 /// which its object gets.
 pub fn atomics(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
-    threads::atomics(module).iter().filter_map(|name| helper(name)).collect()
+    ryvex_codegen::atomics::left(module, ryvex_codegen::Arch::X86_64).iter().filter_map(|name| helper(name)).collect()
 }
 
 /// Adds to `obj` the functions of [`ryvex_codegen::threads`] that
 /// `module` calls and that it does not hold yet.
 pub fn add_needed(module: &ryvex_ir::Module, obj: &mut ryvex_codegen::Object) -> Result<()> {
-    for name in threads::needed(module) {
+    for name in ryvex_codegen::atomics::needed(module, ryvex_codegen::Arch::X86_64) {
         if obj.functions.iter().any(|f| f.name == name) {
             continue;
         }

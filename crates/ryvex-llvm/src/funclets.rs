@@ -203,7 +203,10 @@ fn operands_mut(k: &mut InstKind, f: &mut dyn FnMut(&mut Operand)) {
         InstKind::CmpXchg { ptr, cmp, new, .. } => each(&mut [ptr, cmp, new]),
         InstKind::VaArg { list, .. } => each(&mut [list]),
         InstKind::CatchPad { args, .. } => args.iter_mut().for_each(|t| f(&mut t.value)),
-        InstKind::Fence | InstKind::LandingPad { .. } | InstKind::CleanupPad { .. } | InstKind::Unsupported(_) => {}
+        InstKind::Fence { .. }
+        | InstKind::LandingPad { .. }
+        | InstKind::CleanupPad { .. }
+        | InstKind::Unsupported(_) => {}
     }
 }
 
@@ -708,9 +711,10 @@ impl<'a, 'm> Outliner<'a, 'm> {
             InstKind::AtomicRmw { value, .. } => value.ty.clone(),
             InstKind::CmpXchg { cmp, .. } => Ty::Struct(vec![cmp.ty.clone(), Ty::Int(1)], false),
             InstKind::CatchPad { .. } | InstKind::CleanupPad { .. } => Ty::Token,
-            InstKind::Store { .. } | InstKind::Fence | InstKind::LandingPad { .. } | InstKind::Unsupported(_) => {
-                Ty::Void
-            }
+            InstKind::Store { .. }
+            | InstKind::Fence { .. }
+            | InstKind::LandingPad { .. }
+            | InstKind::Unsupported(_) => Ty::Void,
         })
     }
 
@@ -1204,6 +1208,7 @@ impl<'a, 'm> Outliner<'a, 'm> {
             value: Typed { ty, value: v },
             ptr,
             atomic: false,
+            weak: false,
             volatile: false,
             align: 1 << at.trailing_zeros().min(4),
         };

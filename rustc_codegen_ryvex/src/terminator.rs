@@ -45,7 +45,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
             TerminatorKind::SwitchInt { discr, targets } => self.lower_switch(discr, targets),
             TerminatorKind::Return => self.lower_return(),
-            TerminatorKind::Unreachable | TerminatorKind::CoroutineDrop => self.term(Term::Trap),
+            TerminatorKind::Unreachable | TerminatorKind::CoroutineDrop => self.term(Term::Unreachable),
             TerminatorKind::UnwindResume => self.lower_resume(),
             TerminatorKind::UnwindTerminate(reason) => self.lower_terminate(*reason),
             TerminatorKind::Drop { place, target, unwind, .. } => {
@@ -300,6 +300,11 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         }
         let callee = target_fn.expect("a callee");
         let landing = self.unwind_block(unwind, fn_abi.can_unwind);
+        if let Callee::Symbol(s) = &callee
+            && !fn_abi.can_unwind
+        {
+            self.cx.nounwind.insert(s.clone());
+        }
         self.emit_call(callee, ir_args, &csig, dest, landing);
         self.finish_call(target);
     }
@@ -309,7 +314,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     fn finish_call(&mut self, target: Option<ryvex_ir::Block>) {
         match target {
             Some(b) => self.jump(b),
-            None => self.trap(),
+            None => self.unreachable(),
         }
     }
 
@@ -463,7 +468,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         let dest = PlaceRef::new(dummy, fn_abi.ret.layout);
         let landing = unwind.and_then(|u| self.unwind_block(u, fn_abi.can_unwind));
         self.emit_call(Callee::Symbol(sym), ir_args, &csig, dest, landing);
-        self.trap();
+        self.unreachable();
     }
 
     // --- Drops and checks ----------------------------------------------------------
@@ -556,6 +561,6 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             _ => (msg.panic_function(), vec![]),
         };
         self.call_lang_item(item, args, Some(location), Some(unwind));
-        self.term(Term::Trap);
+        self.term(Term::Unreachable);
     }
 }

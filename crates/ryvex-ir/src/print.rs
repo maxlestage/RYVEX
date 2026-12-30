@@ -14,6 +14,10 @@ impl fmt::Display for Module {
             writeln!(f, "extern fixed {}", sym(w))?;
             first = false;
         }
+        for w in &self.nounwind {
+            writeln!(f, "extern nounwind {}", sym(w))?;
+            first = false;
+        }
         for u in &self.used {
             writeln!(f, "{} {}", if u.retain { "retain" } else { "used" }, sym(&u.symbol))?;
             first = false;
@@ -460,6 +464,7 @@ pub fn term_text(t: &Term) -> String {
             format!("switch {v}, [{}], {default}", parts.join(", "))
         }
         Term::Trap => "trap".into(),
+        Term::Unreachable => "unreachable".into(),
         Term::Invoke(next, landing) => format!("invoke {next}, {landing}"),
         Term::Resume(v) => format!("resume {v}"),
     }

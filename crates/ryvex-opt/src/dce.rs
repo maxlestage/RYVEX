@@ -5,7 +5,8 @@
 //! divisions that may stop the program, parameters, and the operands of
 //! terminators; everything a live instruction reads is live. Whatever else is
 //! placed in a reachable block is removed, unused loads and slots included,
-//! and so are cycles of phis that only feed each other. The unread results of
+//! and so are cycles of phis that only feed each other, and the marks of where
+//! a slot that is gone was in use ([`ryvex_ir::Life`]). The unread results of
 //! a call stay when a later result of it is read.
 
 use crate::util::{division_may_trap, remove_marked};
@@ -62,7 +63,12 @@ pub fn run(f: &mut Function) -> bool {
     let mut dead = vec![false; f.insts.len()];
     for &b in &cfg.rpo {
         for &v in &f.block(b).insts {
-            dead[v.index()] = !live[v.index()];
+            // The marks of where a slot is in use go with it.
+            let inst = f.inst(v);
+            let of_none = ryvex_ir::is_life_mark(inst)
+                && ryvex_ir::life_mark(inst)
+                    .is_none_or(|(s, _)| !live[s.index()] || !matches!(f.inst(s), Inst::Slot { .. }));
+            dead[v.index()] = !live[v.index()] || of_none;
         }
     }
     remove_marked(f, &dead)

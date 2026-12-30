@@ -38,7 +38,9 @@ fn x86_int(n: u8, size: u8) -> String {
 }
 
 fn sum(symbol: &str, offset: i64) -> String {
-    if offset == 0 { symbol.into() } else { format!("{symbol}{offset:+}") }
+    // `$s4main` of Swift would be a number.
+    let symbol = if symbol.starts_with('$') { format!("\"{symbol}\"") } else { crate::naked::quoted(symbol) };
+    if offset == 0 { symbol } else { format!("{symbol}{offset:+}") }
 }
 
 fn x86(machine: Machine, intel: bool, op: &Operand, modifier: Option<char>) -> Option<String> {
@@ -324,7 +326,20 @@ pub fn dialect(template: &str, intel: bool) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::without_dollars;
+    use super::{Machine, Operand, expand, without_dollars};
+
+    /// The names of Swift start with a dollar, those of others have spaces.
+    #[test]
+    fn names_that_are_no_words() {
+        for (name, want) in [
+            ("word", "incq word+8(%rip)"),
+            ("$s4mainWL", "incq \"$s4mainWL\"+8(%rip)"),
+            ("two words", "incq \"two words\"+8(%rip)"),
+        ] {
+            let at = Operand::Symbol { name: name.into(), offset: 8 };
+            assert_eq!(expand(Machine::X86_64, false, "incq %0", &[at]).unwrap(), want);
+        }
+    }
 
     #[test]
     fn a_number_of_intel_has_no_dollar() {

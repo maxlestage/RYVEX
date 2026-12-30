@@ -1625,7 +1625,7 @@ impl Compiled<'_> {
         for &v in f.blocks.iter().flat_map(|b| &b.insts) {
             let Inst::Debug(var, what) = *f.inst(v) else { continue };
             let (scope, n) = debug_var_parts(var);
-            if n >= DEBUG_CALL_MARK {
+            if n >= ryvex_ir::DEBUG_VARS {
                 continue;
             }
             let slot = if let DebugValue::Addr(s) = what { Some(s) } else { None };

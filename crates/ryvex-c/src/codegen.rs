@@ -1221,7 +1221,7 @@ impl<'a> FnGen<'a> {
         let mut s = inner;
         while !around.contains(&s) {
             for (i, &of) in self.lines.local_scopes.clone().iter().enumerate() {
-                if of == s && self.declared(i) && i < ryvex_ir::DEBUG_CALL_MARK as usize {
+                if of == s && self.declared(i) && i < ryvex_ir::DEBUG_VARS as usize {
                     self.push(Inst::Debug(i as u32, ryvex_ir::DebugValue::Out), None);
                 }
             }
@@ -1253,7 +1253,7 @@ impl<'a> FnGen<'a> {
         self.lines.local_scopes[i] = self.scope;
         let l = &self.def.locals[i];
         // The marks number the locals below those of the scope.
-        if !self.marks || l.name.is_empty() || l.name.starts_with('.') || i >= ryvex_ir::DEBUG_CALL_MARK as usize {
+        if !self.marks || l.name.is_empty() || l.name.starts_with('.') || i >= ryvex_ir::DEBUG_VARS as usize {
             return;
         }
         let at = self.locals[i];
@@ -5664,7 +5664,7 @@ impl<'a> FnGen<'a> {
                 if self.looks_for(Checks::UNREACHABLE) {
                     self.sanitize_unreachable(e.loc);
                 } else {
-                    self.term(Term::Trap);
+                    self.term(Term::Unreachable);
                 }
                 RV::None
             }
@@ -5784,7 +5784,7 @@ impl<'a> FnGen<'a> {
     /// An operation of [`ryvex_codegen::threads`] on the `size` bytes at
     /// `p`.
     fn atomic_call(&mut self, op: &str, size: u64, args: Vec<Value>) -> Value {
-        let ret = (op != "store").then_some(T::I64);
+        let ret = (!matches!(op, "store" | "put")).then_some(T::I64);
         self.push(Inst::Call(format!("__ryvex_atomic_{op}_{size}"), args, false), ret)
     }
 
@@ -5817,7 +5817,12 @@ impl<'a> FnGen<'a> {
             if self.unit.atomic_bytes == 0 {
                 return err(loc, "atomic operations are not supported on this target");
             }
-            self.push(Inst::Call("__ryvex_atomic_fence".into(), vec![], false), None);
+            let fence = match op {
+                AtomicOp::Signal => Inst::Asm(Box::new(ryvex_ir::Asm::barrier())),
+                AtomicOp::Order => Inst::Call("__ryvex_atomic_order".into(), vec![], false),
+                _ => Inst::Call("__ryvex_atomic_fence".into(), vec![], false),
+            };
+            self.push(fence, None);
             return Ok(RV::None);
         };
         let of = object.ty.value();
@@ -5830,7 +5835,7 @@ impl<'a> FnGen<'a> {
                 let bits = self.atomic_call("load", size, vec![p]);
                 Ok(self.atomic_value(bits, of))
             }
-            AtomicOp::Store | AtomicOp::Swap => {
+            AtomicOp::Store | AtomicOp::Put | AtomicOp::Swap => {
                 let v = self.expr(&args[0])?;
                 let bits = self.atomic_bits(v, of, loc)?;
                 let (p, size) = self.atomic_place(object, loc)?;
@@ -5838,7 +5843,7 @@ impl<'a> FnGen<'a> {
                     let old = self.atomic_call("swap", size, vec![p, bits]);
                     return Ok(self.atomic_value(old, of));
                 }
-                self.atomic_call("store", size, vec![p, bits]);
+                self.atomic_call(if *op == AtomicOp::Put { "put" } else { "store" }, size, vec![p, bits]);
                 Ok(if ty.is_void() { RV::None } else { v })
             }
             AtomicOp::CompareSwap { wrote } => {
@@ -5936,7 +5941,7 @@ impl<'a> FnGen<'a> {
                 self.switch_to(done);
                 Ok(if *old { value } else { new })
             }
-            AtomicOp::Fence => err(loc, "internal error: a fence on an object"),
+            AtomicOp::Fence | AtomicOp::Order | AtomicOp::Signal => err(loc, "internal error: a fence on an object"),
         }
     }
 

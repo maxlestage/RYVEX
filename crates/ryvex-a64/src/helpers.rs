@@ -461,13 +461,13 @@ fn cas_16() -> CompiledFunction {
 /// The atomic operations `module` calls ([`ryvex_codegen::threads::atomics`]),
 /// which its object gets.
 pub fn atomics(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
-    ryvex_codegen::threads::atomics(module).iter().filter_map(|name| helper(name)).collect()
+    ryvex_codegen::atomics::left(module, ryvex_codegen::Arch::Aarch64).iter().filter_map(|name| helper(name)).collect()
 }
 
 /// Adds to `obj` the functions of [`ryvex_codegen::threads`] that
 /// `module` calls and that it does not hold yet.
 pub fn add_needed(module: &ryvex_ir::Module, obj: &mut ryvex_codegen::Object) -> ryvex_codegen::Result<()> {
-    for name in ryvex_codegen::threads::needed(module) {
+    for name in ryvex_codegen::atomics::needed(module, ryvex_codegen::Arch::Aarch64) {
         if obj.functions.iter().any(|f| f.name == name) {
             continue;
         }

@@ -34,6 +34,9 @@ fn extension(f: &Function, p: Value, q: Value) -> Option<CastOp> {
             }
             _ => return None,
         }
+        if !zero && !sign {
+            return None;
+        }
     }
     match (zero, sign) {
         (true, _) => Some(CastOp::Zext),

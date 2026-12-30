@@ -24,7 +24,7 @@ use crate::llvm::{Arg, Const, Operand, Ty};
 use crate::translate::{Fx, Late, Sc, native};
 use ryvex_codegen::Arch;
 use ryvex_codegen::int128::{self, Helper, Pair};
-use ryvex_ir::{BinOp, ByteOrder, CastOp, FCond, FmaOp, ICond, Inst, Type, UnOp, Value};
+use ryvex_ir::{BinOp, ByteOrder, CastOp, FCond, FmaOp, ICond, Inst, Life, Type, UnOp, Value};
 
 /// The name of a function on `i128` the module adds, local to it.
 pub(crate) fn helper_name(helper: Helper) -> String {
@@ -243,9 +243,21 @@ impl Fx<'_, '_> {
             args.get(i).ok_or_else(|| Error::new(0, format!("@{name}: missing argument {i}")))
         };
         match base {
-            // Hints, debug information, lifetimes: nothing to do.
-            "dbg" | "lifetime" | "invariant" | "assume" | "sideeffect" | "donothing" | "pseudoprobe" | "var"
-            | "codeview" | "experimental"
+            // Where the variable of an `alloca` starts and ends: what the
+            // optimizer gives one place in the frame to several with.
+            "lifetime" => {
+                let what = if two == "lifetime.start" { Life::Starts } else { Life::Ends };
+                let slot = args.last().and_then(|x| self.arg(x).ok());
+                if let Some(&[s]) = slot.as_deref()
+                    && matches!(self.f.inst(s), Inst::Slot { .. })
+                {
+                    self.push(what.mark(s), None);
+                }
+                return Ok(vec![]);
+            }
+            // Hints, debug information: nothing to do.
+            "dbg" | "invariant" | "assume" | "sideeffect" | "donothing" | "pseudoprobe" | "var" | "codeview"
+            | "experimental"
                 if base != "experimental" || two == "experimental.noalias" =>
             {
                 return Ok(vec![]);

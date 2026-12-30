@@ -1550,6 +1550,57 @@ pub const DEBUG_SCOPE_MARK: u32 = (1 << DEBUG_SCOPE_SHIFT) - 1;
 /// The number, in a scope, of the marks of the place of a call
 /// ([`DebugValue::Line`]).
 pub const DEBUG_CALL_MARK: u32 = (1 << DEBUG_SCOPE_SHIFT) - 2;
+/// Numbers of the scope 0 that are no variables either, and nothing for a
+/// debugger: what is in the slot of a mark of the first
+/// ([`DebugValue::Addr`]) starts there, and ends at a mark of the second. One
+/// of the second with [`DebugValue::Value`] is where it ended on some of the
+/// ways there: it has ended on all of them if nothing after it, before the
+/// next start, names the slot.
+/// Between an end and the next start, nothing reads or writes the slot, which
+/// can hold something else. A mark can always be left out; one is never
+/// moved, nor an access through any address moved after an end.
+pub const DEBUG_LIVE_MARK: u32 = (1 << DEBUG_SCOPE_SHIFT) - 3;
+/// See [`DEBUG_LIVE_MARK`].
+pub const DEBUG_DEAD_MARK: u32 = (1 << DEBUG_SCOPE_SHIFT) - 4;
+/// The variables a scope can have: the numbers from here on are marks of
+/// another kind.
+pub const DEBUG_VARS: u32 = DEBUG_DEAD_MARK;
+
+/// Whether an instruction is a mark of where what is in a slot starts or ends
+/// ([`DEBUG_LIVE_MARK`]), whatever became of the slot.
+pub fn is_life_mark(inst: &Inst) -> bool {
+    matches!(inst, Inst::Debug(DEBUG_LIVE_MARK | DEBUG_DEAD_MARK, _))
+}
+
+/// What a mark of [`is_life_mark`] says of what is in a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Life {
+    Starts,
+    Ends,
+    /// On some of the ways there.
+    MayEnd,
+}
+
+impl Life {
+    /// The mark for the slot `s`.
+    pub fn mark(self, s: Value) -> Inst {
+        match self {
+            Life::Starts => Inst::Debug(DEBUG_LIVE_MARK, DebugValue::Addr(s)),
+            Life::Ends => Inst::Debug(DEBUG_DEAD_MARK, DebugValue::Addr(s)),
+            Life::MayEnd => Inst::Debug(DEBUG_DEAD_MARK, DebugValue::Value(s)),
+        }
+    }
+}
+
+/// The slot a mark of [`is_life_mark`] names, and what it says of it.
+pub fn life_mark(inst: &Inst) -> Option<(Value, Life)> {
+    match *inst {
+        Inst::Debug(DEBUG_LIVE_MARK, DebugValue::Addr(a)) => Some((a, Life::Starts)),
+        Inst::Debug(DEBUG_DEAD_MARK, DebugValue::Addr(a)) => Some((a, Life::Ends)),
+        Inst::Debug(DEBUG_DEAD_MARK, DebugValue::Value(a)) => Some((a, Life::MayEnd)),
+        _ => None,
+    }
+}
 
 /// The number of the marks of variable (or mark) `n` of scope `scope`
 /// ([`DEBUG_SCOPE_SHIFT`]); none when either does not fit.
@@ -2055,8 +2106,13 @@ pub enum Term {
     /// `cond != 0` goes to the first block, else to the second.
     Br(Value, Block, Block),
     Switch(Value, Vec<(u64, Block)>, Block),
-    /// Stops the program: unreachable code, a failed check.
+    /// Stops the program: a failed check.
     Trap,
+    /// Never reached, as the language promises: the default of a `match` on
+    /// every variant, the end of a call that never returns. The optimizer
+    /// may leave out the ways that lead here and do nothing before; the
+    /// interpreter and most backends stop, as for [`Term::Trap`].
+    Unreachable,
     /// The call of the block (its last instruction, before the `result`s
     /// that read it) may unwind: when it returns, the first block is next;
     /// when an exception goes through it, the second, a landing block
@@ -2070,9 +2126,14 @@ pub enum Term {
 }
 
 impl Term {
+    /// Whether nothing goes on after the block.
+    pub fn stops(&self) -> bool {
+        matches!(self, Term::Trap | Term::Unreachable)
+    }
+
     pub fn successors(&self) -> Vec<Block> {
         match self {
-            Term::Ret(_) | Term::Trap | Term::Resume(_) => vec![],
+            Term::Ret(_) | Term::Trap | Term::Unreachable | Term::Resume(_) => vec![],
             Term::Jump(b) => vec![*b],
             Term::Br(_, t, e) | Term::Invoke(t, e) => vec![*t, *e],
             Term::Switch(_, cases, default) => {
@@ -2085,7 +2146,7 @@ impl Term {
 
     pub fn map_successors(&mut self, mut f: impl FnMut(&mut Block)) {
         match self {
-            Term::Ret(_) | Term::Trap | Term::Resume(_) => {}
+            Term::Ret(_) | Term::Trap | Term::Unreachable | Term::Resume(_) => {}
             Term::Jump(b) => f(b),
             Term::Br(_, t, e) | Term::Invoke(t, e) => {
                 f(t);
@@ -2102,7 +2163,7 @@ impl Term {
         match self {
             Term::Ret(v) => *v,
             Term::Br(v, ..) | Term::Switch(v, ..) | Term::Resume(v) => Some(*v),
-            Term::Jump(_) | Term::Trap | Term::Invoke(..) => None,
+            Term::Jump(_) | Term::Trap | Term::Unreachable | Term::Invoke(..) => None,
         }
     }
 
@@ -2682,9 +2743,11 @@ impl Function {
     }
 
     /// Whether the function holds marks for a debugger ([`Inst::Debug`]),
-    /// or the inlined calls they name.
+    /// or the inlined calls they name. Those of where the slots are in use
+    /// ([`Life`]) are for the optimizer.
     pub fn has_debug(&self) -> bool {
-        !self.inlined.is_empty() || self.blocks.iter().flat_map(|b| &b.insts).any(|&v| self.inst(v).is_debug())
+        let mark = |inst: &Inst| inst.is_debug() && !is_life_mark(inst);
+        !self.inlined.is_empty() || self.blocks.iter().flat_map(|b| &b.insts).any(|&v| mark(self.inst(v)))
     }
 
     /// Whether an instruction or a terminator has a line of the source
@@ -2887,6 +2950,11 @@ pub struct Module {
     /// vector registers. Nothing is known of the others, and a symbol that
     /// the module defines may be here too, where it says nothing.
     pub fixed: Vec<String>,
+    /// The functions no exception leaves, as the source says (`nothrow` of
+    /// C++, `nounwind` of LLVM, `extern "C"` of Rust): a call of one needs
+    /// no landing block. Nothing is known of the others but what their code
+    /// shows, for those the module defines.
+    pub nounwind: Vec<String>,
     pub aliases: Vec<Alias>,
     pub ifuncs: Vec<Ifunc>,
     /// The symbols that are kept, or asked of the linker, though nothing

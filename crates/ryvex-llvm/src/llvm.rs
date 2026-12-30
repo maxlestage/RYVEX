@@ -238,6 +238,9 @@ pub enum InstKind {
         value: Typed,
         ptr: Typed,
         atomic: bool,
+        /// Atomic, of an order that is not the whole program's (`release`,
+        /// `monotonic`...).
+        weak: bool,
         volatile: bool,
         align: u64,
     },
@@ -299,7 +302,12 @@ pub enum InstKind {
         new: Typed,
         align: u64,
     },
-    Fence,
+    /// `weak`: of an order that is not the whole program's; `alone`: for
+    /// this thread only (`syncscope("singlethread")`).
+    Fence {
+        weak: bool,
+        alone: bool,
+    },
     VaArg {
         list: Typed,
         ty: Ty,
